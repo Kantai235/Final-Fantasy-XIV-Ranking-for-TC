@@ -72,6 +72,8 @@ npm run test:report-status
    若已建立停用的 `ffxiv-rankings-scheduler`，可跳過上述首次建立步驟，直接到 Cloudflare Dashboard 的 **Workers & Pages → ffxiv-rankings-scheduler → Settings → Variables and Secrets → Add**，選擇 **Secret**，名稱填入 `GITHUB_ACTIONS_TOKEN`、值填入專用 PAT，再按 **Deploy**。確認 `ENABLED` 仍為 `false`，接著依第 3、4 步檢查 repo 狀態並啟用；新增 secret 本身不代表排程已啟用。[官方 Dashboard 設定流程](https://developers.cloudflare.com/workers/configuration/secrets/#via-the-dashboard)
 
 3. 確認 repo 沒有執行中或卡住的排隊任務後，才發布新的 GitHub workflow 與配套程式碼。切換共用 concurrency group 時，舊版正在執行的 run 仍使用舊群組；不要在它尚未完成時推送切換，以免新舊群組同時發布。**不要先移除線上的原生 cron，卻尚未準備好 Worker 與 secret。**
+
+   若希望切換後第一輪由 Cloudflare 觸發，可在確認空閒後暫時停用 `update_rankings.yml`，讀回 `state=disabled_manually` 並再次檢查整個 repo 的未完成任務，再推送主分支。核對遠端 commit 後立即重新啟用，確認 `state=active` 才進入第 4 步。推送失敗也必須重新啟用 workflow，不能讓原有自動更新永久停擺。停用期間不能假設已排入的事件會被清除；若出現其他正常任務，應等待完成，不能為了驗證取消它。[GitHub 停用與啟用說明](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/disable-and-enable-workflows)
 4. 主分支已包含新的 inputs、run-name 與互斥設定後，啟用 Worker：
 
    ```bash
