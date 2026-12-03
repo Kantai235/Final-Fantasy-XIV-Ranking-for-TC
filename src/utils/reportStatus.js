@@ -571,17 +571,28 @@ export function 格式化相對等待時間(目標時間, 目前時間 = new Dat
 
 export function 建立未收錄提示(更新狀態, 目前時間 = new Date()) {
   const schedule = 更新狀態?.schedule || {};
-  const nextRun = 取得下一輪排程時間(目前時間, 讀取Cron分鐘列表(schedule.workflow_cron_utc));
+  const 是外部排程 = schedule.scheduler_source === "cloudflare";
+  const checkIntervalMinutes = Number(schedule.scheduler_check_interval_minutes) || 5;
+  // 公開 JSON 不是 Actions 即時狀態，無法知道排隊中的任務何時結束。
+  // 外部排程模式因此只呈現檢查頻率，不用最後發布時間或 cron 猜測啟動時間；
+  // 沒有新來源標記的歷史快照仍沿用原本 GitHub cron 的顯示規則。
+  const nextRun = 是外部排程
+    ? null
+    : 取得下一輪排程時間(目前時間, 讀取Cron分鐘列表(schedule.workflow_cron_utc));
   const workflowIntervalMinutes = Number(schedule.interval_minutes) || 30;
   const delayedStartHours = Number(schedule.delayed_scan_recent_gap_hours) || 24;
   const delayedLookbackHours = Number(schedule.delayed_scan_lookback_hours) || 72;
   const historyWindowHours = Number(schedule.history_scan_window_hours) || 168;
 
   return {
-    next_run_at_iso: nextRun.toISOString(),
-    next_run_wait_text: 格式化相對等待時間(nextRun, 目前時間),
+    schedule_label: 是外部排程 ? "更新排程" : "下一輪排程",
+    schedule_value: 是外部排程 ? `每 ${checkIntervalMinutes} 分鐘檢查` : null,
+    next_run_at_iso: nextRun?.toISOString() ?? null,
+    next_run_wait_text: 是外部排程 ? "忙碌時等待目前更新完成" : 格式化相對等待時間(nextRun, 目前時間),
     notes: [
-      `如果這是剛上傳且已公開的通關紀錄，通常下一次每 ${workflowIntervalMinutes} 分鐘排程後就會被掃到；下一輪約 ${格式化相對等待時間(nextRun, 目前時間)}。`,
+      是外部排程
+        ? `排程每 ${checkIntervalMinutes} 分鐘檢查一次，空閒時目標約每 ${workflowIntervalMinutes} 分鐘啟動更新；已有執行或排隊中的任務時會等待完成，因此無法預告下一次實際開始時間。公開通關紀錄仍需等資料抓取、建置與發布完成後才會出現。`
+        : `如果這是剛上傳且已公開的通關紀錄，通常下一次每 ${workflowIntervalMinutes} 分鐘排程後就會被掃到；下一輪約 ${格式化相對等待時間(nextRun, 目前時間)}。`,
       `如果 FFLogs 還沒匯出通關 fight，近期重查窗會在最近 ${Number(schedule.no_clear_retry_hours) || 24} 小時內反覆補查。`,
       `如果是上傳時間落在 ${delayedStartHours}-${delayedLookbackHours} 小時前、後來才公開或延後出現在 reports 列表的紀錄，延遲掃描會嘗試補抓。`,
       `更舊的歷史戰鬥會進入歷史補查輪巡；目前每輪推進 ${historyWindowHours} 小時視窗，實際等待時間取決於候選量與 FFLogs 回應狀態。`,

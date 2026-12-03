@@ -27,9 +27,11 @@ npm run build
 
 ## GitHub Actions 排程
 
-`.github/workflows/update_rankings.yml` 會每 30 分鐘執行一次，約在每小時第 17 與 47 分觸發，也支援 `workflow_dispatch` 手動觸發。排程避開整點執行，降低 GitHub Actions 高峰時段延遲機率。
+`.github/workflows/update_rankings.yml` 保留 `push main` 與 `workflow_dispatch`，移除 GitHub 原生 `schedule`。自動觸發由 `workers/rankings-scheduler/` 的 Cloudflare Worker 負責：每 5 分鐘檢查一次，repo 沒有執行中、排隊或等待任務，且距離上一輪排行榜 run 建立已達 30 分鐘時才送出 dispatch。忙碌時不新增任務、不取消現有更新，也不累積每個漏掉時段的補跑。
 
-排程會以 GitHub 預設分支上的最新版 workflow 與設定檔執行；本機尚未 commit / push 的 `config/encounters.json` 變更不會被自動更新流程使用。
+Worker 預設 `ENABLED=false`，不能只發布移除原生排程的 workflow 就視為完成切換。首次部署與啟用順序、專用 GitHub 憑證及阻擋狀態見 [Cloudflare 排程器](cloudflare-rankings-scheduler.md)。正式更新與緊急部署都只允許 `main`，共用 `rankings-production` concurrency group 並設定 `cancel-in-progress: false`，保護預檢與觸發之間可能出現的人工／push 競爭。本機尚未 commit / push 的副本設定不會被正式更新使用。
+
+30 分鐘是空閒時的觸發目標，不是完成更新的保證；一輪抓取、回補、建置與發布超過一小時時，下一輪會等待它結束。公開更新狀態以選填的 Cloudflare 排程欄位描述檢查頻率，FAQ 不再推算固定第 17／47 分的精確下一輪時間；舊版狀態資料仍可讀取。
 
 工作流程摘要：
 
@@ -59,7 +61,7 @@ npm run build
 
 `.github/workflows/emergency_deploy.yml` 是手動觸發的緊急部署通道，用於前端 hotfix、空白頁修復、SEO/OG 產物修正或 Cloudflare 快取異常。這條流程 checkout 主 repo 後先由 Data repo hydrate 最新權威快照，再執行 `npm run build`、上傳 `dist/` 並部署 GitHub Pages；它不會執行正式 FFLogs 抓取、不會推進掃描點，也不會發布新資料。
 
-緊急部署同樣只做淺層 partial clone，因為主 repo 只需要目前程式碼，資料則來自 Data repo 的單一 root snapshot。
+緊急部署同樣只做淺層 partial clone，因為主 repo 只需要目前程式碼，資料則來自 Data repo 的單一 root snapshot。它與正式更新共用互斥鎖，不會取消正在執行的工作；人工觸發時若正式更新尚未完成，會等待可用時段。
 
 緊急部署與正式排程共用 `og-fonts-{OS}-{architecture}-{setup script hash}` Actions cache。快取只包含 OG SVG 使用的 Noto Sans CJK TC Regular／Bold，不保存整個 `/usr/share/fonts`；runner 每輪仍會執行 `fc-cache`，並確認 `fontconfig` 可辨識 Regular／Bold family，避免快取存在但實際轉圖時退回錯誤字型。
 

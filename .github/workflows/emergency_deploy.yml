@@ -18,12 +18,14 @@ permissions:
   id-token: write
 
 concurrency:
-  group: emergency-deploy-${{ github.ref }}
-  cancel-in-progress: true
+  # 與排行榜更新共用鎖，避免同時發布 Pages，也不取消尚未完成的資料更新。
+  group: rankings-production
+  cancel-in-progress: false
 
 jobs:
   emergency-deploy:
     name: 不抓 FFLogs，直接建置並部署
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment:
       name: github-pages

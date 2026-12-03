@@ -248,8 +248,8 @@ const 查詢摘要 = computed(() => [
     value: 格式化紀錄時間(更新狀態.value?.rankings_updated_at_iso || 報告索引.value?.generated_at_iso),
   },
   {
-    label: "下一輪排程",
-    value: 格式化紀錄時間(未收錄提示.value.next_run_at_iso),
+    label: 未收錄提示.value.schedule_label,
+    value: 未收錄提示.value.schedule_value || 格式化紀錄時間(未收錄提示.value.next_run_at_iso),
     secondary_value: 未收錄提示.value.next_run_wait_text,
   },
 ]);
@@ -584,7 +584,7 @@ watch(
           <header class="常見問題區塊標題">
             <span>FFLogs 檢查工具</span>
             <h2>貼上 report 網址，先確認目前收錄狀態</h2>
-            <p>這裡會比對站內已建好的靜態索引，判斷 report 是否已收錄、是否只命中部分 fight，以及下一輪資料更新等待時間；也可按下查詢公開狀態，確認 FFLogs 目前是否公開可讀。已收錄 report 若確認不可公開，可要求伺服器重新確認公開狀態。</p>
+            <p>這裡會比對站內已建好的靜態索引，判斷 report 是否已收錄、是否只命中部分 fight，並說明資料更新排程；也可按下查詢公開狀態，確認 FFLogs 目前是否公開可讀。已收錄 report 若確認不可公開，可要求伺服器重新確認公開狀態。</p>
           </header>
 
           <section class="Logs檢查工具卡" aria-label="FFLogs 網址檢查">

@@ -133,7 +133,9 @@ Honey B. Lovely 粉絲榜來源在 `data/fun/honey_b_fans.json`，公開檔在 `
 
 這份索引不保存玩家完整成績、FFLogs raw payload、`masterData` 或掃描 checkpoint，也不是判定 report 是否應入庫的權威來源；權威來源仍是 `data/rankings/*.json` 與分片。`public/data/all/report_status_index.json` 則是 hidden delta，只保存額外檢視必要的 hidden report 摘要並以 `base_path="data/report_status_index.json"` 指回公開底稿。
 
-`public/data/update_status.json` 由 `scripts/build_public_status_data.mjs` 從 `data/update_status.json` 與 `public/data/global_stats.json` 產生，公開最近資料更新時間、Actions run URL、總角色/成績數，以及 workflow 的每 30 分鐘排程、近期 24 小時重查、24-72 小時延遲掃描與 168 小時歷史補查視窗摘要。前端只能用這份靜態 JSON 推估等待時間；若使用者需要確認 FFLogs 目前是否公開可讀，常見問題頁會透過 Apps Script Web App 查詢單一 report，但即時可讀不代表已符合排行榜收錄條件。
+`public/data/update_status.json` 由 `scripts/build_public_status_data.mjs` 從 `data/update_status.json` 與 `public/data/global_stats.json` 產生，公開最近資料更新時間、Actions run URL、總角色/成績數，以及空閒時約每 30 分鐘觸發、近期 24 小時重查、24-72 小時延遲掃描與 168 小時歷史補查視窗摘要。它不是 Actions 即時狀態，不能據此判斷目前是否忙碌或宣稱下一輪確切開始時間；若使用者需要確認 FFLogs 目前是否公開可讀，常見問題頁會透過 Apps Script Web App 查詢單一 report，但即時可讀不代表已符合排行榜收錄條件。
+
+Cloudflare 模式維持 `schema_version=1`，在 `schedule` 新增選填的 `scheduler_source="cloudflare"`、`scheduler_cron_utc="*/5 * * * *"`、`scheduler_check_interval_minutes=5`、`skip_when_busy=true`。保留既有字串欄位 `workflow_cron_utc`，新模式用空字串表示沒有 GitHub 原生 cron。新前端只顯示檢查頻率與忙碌等待，不用最後發布時間猜下一輪；缺少新欄位的舊快照仍沿用原本 cron 推算。此擴充不改動歷史 report、fight、player、checkpoint 或副本 key。
 
 `public/data/all/ranking-tables/` 與 `public/data/all/ranking-details/` 輸出 hidden delta：
 

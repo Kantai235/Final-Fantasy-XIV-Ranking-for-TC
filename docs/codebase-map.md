@@ -224,10 +224,24 @@
 
 | 檔案 | 責任 |
 | --- | --- |
-| `.github/workflows/update_rankings.yml` | push、每小時 17／47 分與手動觸發；hydrate、抓取、回補、建置、驗證、Data／Users repo 發布、Pages 部署與 Cloudflare purge。 |
-| `.github/workflows/emergency_deploy.yml` | 手動以既有 Data snapshot 重建並部署，不抓 FFLogs、不發布新資料。 |
+| `.github/workflows/update_rankings.yml` | main push、人工或 Cloudflare dispatch；hydrate、抓取、回補、建置、驗證、Data／Users repo 發布、Pages 部署與 Cloudflare purge，與緊急部署共用不取消的互斥鎖。 |
+| `.github/workflows/emergency_deploy.yml` | 手動以 main 的既有 Data snapshot 重建並部署，不抓 FFLogs、不發布新資料，與正式更新共用互斥鎖。 |
 
 完整步驟、Secrets、Variables 與重試行為見 [deployment.md](deployment.md)。
+
+### Cloudflare 外部排程
+
+| 檔案 | 責任 |
+| --- | --- |
+| `workers/rankings-scheduler/src/index.ts` | 每五分鐘檢查整個 repo 是否忙碌，空閒且達時間條件才 dispatch；限制回應大小、有限 GET 重試、模糊 POST 結果查核與安全日誌。 |
+| `workers/rankings-scheduler/wrangler.jsonc` | Cron、停用預設、目標 repo／workflow／main 與 secret 名稱；關閉公開 HTTP 入口。 |
+| `workers/rankings-scheduler/.dev.vars.example` | 首次部署專用秘密檔的空值範本；真實 `.dev.vars` 必須排除版控。 |
+| `workers/rankings-scheduler/worker-configuration.d.ts` | 由 Wrangler 依設定產生的環境型別。 |
+| `workers/rankings-scheduler/package.json`、`package-lock.json` | 隔離且鎖版的 Wrangler／TypeScript／測試工具鏈，不改主站依賴。 |
+| `workers/rankings-scheduler/tsconfig.json` | Worker 與測試的嚴格型別檢查。 |
+| `workers/rankings-scheduler/test/scheduler.test.ts` | 模擬 GitHub 執行狀態、限流、逾時、模糊送出、設定及憑證保護。 |
+
+啟用順序、額度與故障排查見 [cloudflare-rankings-scheduler.md](cloudflare-rankings-scheduler.md)。
 
 ## 測試檔案
 
@@ -258,6 +272,7 @@
 | `scripts/test_sync_user_leaderboard_repo.mjs` | Users repo 空白初始化、root snapshot、收斂與 lease。 |
 | `scripts/test_fflogs_refresh_queue.mjs` | 待處理 Sheet 欄位、report code、終止狀態、fight 完整性版本相容與錯置修復。 |
 | `scripts/test_report_status.mjs` | FAQ 匿名請求、慢回應、總逾時、取消、錯誤分類與送單不重試。 |
+| `scripts/test_scheduler_status.mjs` | 新舊排程快照相容、隔離公開狀態建置及 FAQ 不猜測下一次更新時間。 |
 
 ## 變更時應同步哪份文件
 

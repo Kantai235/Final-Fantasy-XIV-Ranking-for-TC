@@ -14,7 +14,7 @@ FFXIV 繁中服排行榜是以 FFLogs 公開報告為來源的社群專案，整
 - [版本進度](docs/version-progress.md)比較繁中服與國際服的主要／小版本上線日期，提供各版時長、跨列的主版本總時長、開服歷程、同版本間隔、跨版本內容對照與官方來源；摘要、版本面板與詳情的相隔天數固定為兩服發布日差，摘要的縮短天數只隨已核對的新版本更新；持續中時長與開服天數依台灣當日日期更新。猜測模式顯示兩服首次進度交會、後續小版及可能開始同步的主版本，同步更新各版與主版總時長，區分官方完整日期、月份公告與推測日期並支援分享選取。追上倒數、下一版倒數、日期到期提示與圖表今天標記共用台灣時鐘，日期經過仍須核對實際更新。截至 2026-11-18，繁中服現行版為 7.3；7.35 依站務提供的官方時程資訊固定預定於 2027-01-05，國際服 8.0 正式上市日為 2027-02-23。後續繁中推測採最近三個已完成主版週期的中位數 112 天並對齊週二，未來排程不提前提升目前版本。
 - 坦克與治療職業另整理承傷、治療、防護、過量治療與有效減傷覆蓋等支援統計。
 - FFLogs 報告狀態、hidden delta、同場多份上傳與歷史戰鬥完整性結果都保留可追溯脈絡；新 report 不再執行戰鬥完整性驗證。
-- GitHub Actions 每小時第 17、47 分執行資料更新，並以 GitHub Pages 與 Cloudflare 提供靜態內容。
+- 自動更新改由 Cloudflare 排程器每 5 分鐘檢查，空閒時以約 30 分鐘為觸發目標；repo 有執行中或排隊任務時等待完成。Worker 須依[排程部署文件](docs/cloudflare-rankings-scheduler.md)完成啟用；網站仍以 GitHub Pages 與 Cloudflare 提供靜態內容。
 
 完整功能與規則請見 [功能與頁面](docs/features.md)，網址行為請見 [分享網址、SEO 與 OG](docs/routing-and-seo.md)。
 
@@ -135,6 +135,7 @@ npm run validate:data
 | [docs/routing-and-seo.md](docs/routing-and-seo.md) | 乾淨路徑、舊網址相容、OG／SEO 與 SPA fallback。 |
 | [docs/deployment.md](docs/deployment.md) | GitHub Actions、Data／Users repo 發布與 GitHub Pages 部署。 |
 | [docs/cloudflare-github-pages.md](docs/cloudflare-github-pages.md) | Cloudflare 快取、節流、purge 與維運。 |
+| [docs/cloudflare-rankings-scheduler.md](docs/cloudflare-rankings-scheduler.md) | Cloudflare 外部排程、忙碌略過、憑證、啟用順序與故障排查。 |
 | [config/README.md](config/README.md) | 副本、版本、FFLogs 與站台設定欄位。 |
 | [apps-script/fflogs-report-status/README.md](apps-script/fflogs-report-status/README.md) | FFLogs report 即時可讀狀態與 Google Sheet 待收錄名單。 |
 

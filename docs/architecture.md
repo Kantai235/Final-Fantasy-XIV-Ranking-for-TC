@@ -115,6 +115,7 @@ GA4 是選填功能：`src/analytics.js` 只有在 `VITE_GA_MEASUREMENT_ID` 存�
 ├── docs/                  # 主題文件與 GCD 稽核證據
 ├── schemas/               # 可執行公開資料契約
 ├── scripts/               # 抓取、建置、回補、驗證、同步與維運工具
+├── workers/               # Cloudflare 排程與 GitHub 觸發，不處理 FFLogs 或來源資料
 ├── src/                   # Vue 頁面、元件、狀態、領域、工具與樣式
 ├── public/                # 靜態資產；public/data 由 hydrate／建置產生
 ├── data/                  # Data repo hydrate 的來源資料，不由主 repo 追蹤

@@ -214,3 +214,11 @@
 ### M. 2026-11-20 黑暗之雲有效紀錄更正
 
 1. B.6 與 F.1 將 `chaotic_cloud_of_darkness` 列為 7.2 過版是舊設定錯誤，現以本項更正：滅黑暗之雲自 7.15 開放至目前 7.3 持續有效，不設 `version_cutoff`。Python 與 Node.js 重建在無截止設定時必須清除來源索引殘留的過版欄位；正式更新需重新計算有效分位、最佳成績與統計，並同步 Pages 與 Users repo。歷史 report、fight、player 與 checkpoint 均保留。
+
+### N. 2026-12-04 Cloudflare 外部排程
+
+1. `workers/rankings-scheduler/` 是獨立的 Cloudflare Worker 子專案，只查詢 GitHub 狀態並送出 `workflow_dispatch`，不讀寫排行來源、不呼叫 FFLogs、不取消任務。每 5 分鐘檢查，整個 repo 沒有執行中或排隊／等待任務且距最近排行榜 run 建立已達 30 分鐘時才觸發；忙碌時等待完成，不補建漏掉的每個時段。原有文件中第 17／47 分的 GitHub 排程紀錄由本項更新。
+2. 活躍任務以 repo 層級分別查 `in_progress`、`queued`、`waiting`、`pending`、`requested`，不得只看最新幾筆、限制建立日期或自行忽略舊 queued。API 錯誤或不可信回應時停止觸發；GET 有限重試，POST 結果不明只能查核，不能盲目重送。
+3. 正式更新及緊急部署的 job 只允許 `main`，共用 `rankings-production` concurrency group 且 `cancel-in-progress=false`。新版正式 workflow 移除原生 `schedule`，保留 push 與 dispatch；Cloudflare 以 `scheduler_source`／`scheduler_tick` 及 run-name 追溯送出結果。切換群組前須讓舊版任務完成，部署順序見 `docs/cloudflare-rankings-scheduler.md`。
+4. 公開更新狀態維持 schema v1，新增選填來源、檢查 cron、檢查間隔及忙碌略過欄位；新模式不預告下一次實際啟動時間，舊 cron 快照仍相容。這些狀態是靜態摘要，不得作為即時鎖或成功發布的唯一證據。
+5. Worker 預設停用、沒有公開 HTTP 入口，專用 `GITHUB_ACTIONS_TOKEN` 只存在 Cloudflare secret。免費方案沿用原生 CPU 上限，不宣告付費專用的 `limits.cpu_ms`；單元測試及 dry-run 不代表已部署或已量測實際 CPU。根目錄測試含公開排程相容檢查，Worker 的型別、模擬與打包驗證則在獨立子專案執行。

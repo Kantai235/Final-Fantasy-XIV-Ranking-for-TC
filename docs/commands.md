@@ -98,7 +98,8 @@ npm run python -- scripts/fetch_fflogs.py
 | `npm run read:fflogs-refresh-queue` | Google Sheets | CI 環境輸出 | 讀取 queued／pending／retry report code，合併到本輪 `FFLOGS_RETRY_REPORT_CODES`。 |
 | `npm run complete:fflogs-refresh-queue` | Google Sheets | 外部 | 依來源分片、公開／hidden 索引與 state checkpoint 回寫終止狀態。 |
 | `npm run test:fflogs-refresh-queue` | 否 | 無 | 測試佇列解析、狀態判定與欄位校正。 |
-| `npm run test:report-status` | 否 | 無 | 模擬 FAQ 查詢與送單，測試慢回應、取消、錯誤分類與有限重試。 |
+| `npm run test:report-status` | 否 | 無 | 模擬 FAQ 查詢與送單，測試慢回應、取消、錯誤分類、有限重試及新舊排程提示。 |
+| `npm run test:scheduler-status` | 否 | 無 | 在暫存 fixture 建置新排程狀態，驗證 schema v1 與舊 cron 相容、FAQ 忙碌提示；不讀寫正式資料。 |
 | `npm run test:version-progress` | 否 | 無 | 版本日期、截止日、合併內容、URL 與隔離目錄中的靜態 SEO／OG；不讀玩家資料。 |
 
 Google Sheet 的欄位、權限與狀態生命週期見 [Apps Script 文件](../apps-script/fflogs-report-status/README.md)。
@@ -161,6 +162,21 @@ Users repo 正式同步沒有獨立 npm script，由 workflow 直接執行 `node
 | `npm run cloudflare:estimate` | 否 | 無 | 依 `dist/` 壓縮體積估算 GitHub Pages origin 承載量。 |
 
 Cloudflare 權限、TTL 與事故處理見 [cloudflare-github-pages.md](cloudflare-github-pages.md)。
+
+## Cloudflare 排程器子專案
+
+下列指令使用 `workers/rankings-scheduler/package.json` 的獨立工具鏈，需先執行 `npm --prefix workers/rankings-scheduler ci`。它不會呼叫 FFLogs 或處理正式排行資料。
+
+| 指令 | 外部存取 | 寫入 | 用途 |
+| --- | --- | --- | --- |
+| `npm --prefix workers/rankings-scheduler run types` | 否 | 本機型別檔 | 依 Wrangler 設定產生環境型別。 |
+| `npm --prefix workers/rankings-scheduler run typecheck` | 否 | 無 | 嚴格檢查 Worker 與測試型別。 |
+| `npm --prefix workers/rankings-scheduler test` | 否 | 無 | 模擬 GitHub 回應，驗證忙碌略過、限流及模糊 POST。 |
+| `npm --prefix workers/rankings-scheduler run check` | 否 | 無 | 依序執行 typecheck 與 test。 |
+| `npm --prefix workers/rankings-scheduler run deploy:dry-run` | 不上傳 Worker | 本機 dist | 驗證 Wrangler 設定與 bundle，不啟動服務。 |
+| `npm --prefix workers/rankings-scheduler run deploy` | Cloudflare | 外部 | 部署設定檔的停用預設；正式啟用須另帶 `-- --var ENABLED:true`。 |
+
+憑證與安全切換順序見 [cloudflare-rankings-scheduler.md](cloudflare-rankings-scheduler.md)。根目錄 `npm test` 透過 `test:report-status` 包含排程公開狀態測試；Worker 工具鏈測試需另外執行，避免主站安裝流程強制依賴部署工具。
 
 ## 本機服務
 

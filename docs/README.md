@@ -7,7 +7,7 @@
 - 第一次接手：先讀 [getting-started.md](getting-started.md)，再讀 [architecture.md](architecture.md) 與 [codebase-map.md](codebase-map.md)。
 - 要理解網站：讀 [features.md](features.md) 與 [routing-and-seo.md](routing-and-seo.md)。
 - 要修改資料：先讀 [data-contracts.md](data-contracts.md)，再讀 [data-pipeline.md](data-pipeline.md) 與 [commands.md](commands.md)。
-- 要維運部署：讀 [deployment.md](deployment.md) 與 [cloudflare-github-pages.md](cloudflare-github-pages.md)。
+- 要維運部署：讀 [deployment.md](deployment.md)、[cloudflare-rankings-scheduler.md](cloudflare-rankings-scheduler.md) 與 [cloudflare-github-pages.md](cloudflare-github-pages.md)。
 - 要改副本或 FFLogs 設定：讀 [../config/README.md](../config/README.md)。
 - 要設定 report 即時查詢：讀 [../apps-script/fflogs-report-status/README.md](../apps-script/fflogs-report-status/README.md)。
 
@@ -27,6 +27,7 @@
 | [routing-and-seo.md](routing-and-seo.md) | 前端／部署維護者 | History API 路徑、舊網址相容、SEO／OG 與 fallback。 |
 | [deployment.md](deployment.md) | 維運者 | GitHub Actions、Secrets／Variables、Data／Users repo 與 Pages 部署。 |
 | [cloudflare-github-pages.md](cloudflare-github-pages.md) | 維運者 | Cloudflare DNS、快取、節流、purge 與事故處理。 |
+| [cloudflare-rankings-scheduler.md](cloudflare-rankings-scheduler.md) | 維運者 | 外部排程、忙碌略過、有限重試、專用憑證與啟用順序。 |
 | [../config/README.md](../config/README.md) | 資料維護者 | 設定欄位與不能自動推導的業務語意。 |
 | [../apps-script/fflogs-report-status/README.md](../apps-script/fflogs-report-status/README.md) | 維運者 | Apps Script、Google Sheet 待處理名單與 report 即時可讀狀態。 |
 | [Data repo 的 data/rankings/README.md](https://github.com/Kantai235/Final-Fantasy-XIV-Ranking-for-TC-Data/blob/main/data/rankings/README.md) | 資料維護者 | 權威排行榜來源主檔與 report 分片實體格式。 |

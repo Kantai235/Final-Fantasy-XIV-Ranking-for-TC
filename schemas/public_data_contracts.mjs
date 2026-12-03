@@ -766,6 +766,11 @@ const reportStatusHiddenDeltaPayloadSchema = objectOf({
 
 const publicUpdateScheduleSchema = objectOf({
   workflow_cron_utc: stringSchema,
+  // 新欄位皆為選填，讓切換排程前的公開快照仍通過同一份 v1 契約。
+  scheduler_source: optional(stringSchema),
+  scheduler_cron_utc: optional(stringSchema),
+  scheduler_check_interval_minutes: optional(integerSchema),
+  skip_when_busy: optional(booleanSchema),
   interval_minutes: integerSchema,
   incremental_lookback_hours: integerSchema,
   no_clear_retry_hours: integerSchema,

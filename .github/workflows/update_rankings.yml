@@ -1,12 +1,27 @@
 name: 更新排行榜資料
+run-name: ${{ github.event_name == 'workflow_dispatch' && inputs.scheduler_source == 'cloudflare' && format('更新排行榜資料・Cloudflare・{0}', inputs.scheduler_tick) || format('更新排行榜資料・{0}', github.event_name) }}
 
 on:
   push:
     branches:
       - main
-  schedule:
-    - cron: "17,47 * * * *"
+  # 自動排程統一由 Cloudflare 在確認 repo 沒有執行中或排隊任務後送出。
+  # GitHub 原生 schedule 會在忙碌時自行建立 pending run，因此不再保留第二個自動入口。
   workflow_dispatch:
+    inputs:
+      scheduler_source:
+        description: "觸發來源；Cloudflare 排程器使用 cloudflare，人工更新保留 manual。"
+        type: choice
+        required: true
+        default: manual
+        options:
+          - manual
+          - cloudflare
+      scheduler_tick:
+        description: "Cloudflare 本輪檢查的 UTC ISO 時間，供確認送出結果；人工更新可留空。"
+        type: string
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -14,12 +29,15 @@ permissions:
   id-token: write
 
 concurrency:
-  group: update-rankings-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' || github.event_name == 'push' }}
+  # 與緊急部署共用正式環境鎖。Worker 的查詢與 dispatch 之間仍可能有人工
+  # 觸發／push，這裡必須保留最後一道互斥保護，且不可中斷尚未發布的抓取成果。
+  group: rankings-production
+  cancel-in-progress: false
 
 jobs:
   update-rankings:
     name: 抓取 FFLogs 並更新排行榜
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment:
       name: github-pages

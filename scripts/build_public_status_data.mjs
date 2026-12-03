@@ -10,7 +10,14 @@ const globalStatsPath = path.join(rootDir, "public", "data", "global_stats.json"
 const publicStatusPath = path.join(rootDir, "public", "data", "update_status.json");
 
 const workflowSchedule = Object.freeze({
-  workflow_cron_utc: "17,47 * * * *",
+  // 外部排程只負責檢查是否可以啟動，忙碌時不建立下一輪工作。
+  // 保留舊欄位及 schema v1，避免既有快照失去相容性；空字串表示已無
+  // GitHub 原生 cron，不能把每五分鐘的檢查誤當成資料更新完成時間。
+  workflow_cron_utc: "",
+  scheduler_source: "cloudflare",
+  scheduler_cron_utc: "*/5 * * * *",
+  scheduler_check_interval_minutes: 5,
+  skip_when_busy: true,
   interval_minutes: 30,
   incremental_lookback_hours: 24,
   no_clear_retry_hours: 24,

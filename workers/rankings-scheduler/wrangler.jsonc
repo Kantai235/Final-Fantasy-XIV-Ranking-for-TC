@@ -1,0 +1,22 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "ffxiv-rankings-scheduler",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-03",
+  "compatibility_flags": ["nodejs_compat"],
+  "upload_source_maps": true,
+  "workers_dev": false,
+  "preview_urls": false,
+  // Free 方案本身限制每次 Cron 10ms CPU；自訂 limits.cpu_ms 僅限付費方案。
+  "observability": { "enabled": true, "head_sampling_rate": 1 },
+  "triggers": { "crons": ["*/5 * * * *"] },
+  "vars": {
+    "GITHUB_REPOSITORY": "Kantai235/Final-Fantasy-XIV-Ranking-for-TC",
+    "GITHUB_WORKFLOW": "update_rankings.yml",
+    "GITHUB_REF": "main",
+    "TARGET_INTERVAL_MINUTES": "30",
+    "ENABLED": "false"
+  },
+  // 只宣告名稱供 wrangler types 產生型別；實際值必須由 secret put 安全設定。
+  "secrets": { "required": ["GITHUB_ACTIONS_TOKEN"] }
+}
