@@ -172,7 +172,10 @@ class GitHubClient {
           headers: { ...this.headers(), ...(body ? { "Content-Type": "application/json" } : {}) },
           ...(body ? { body } : {}),
           signal: controller.signal,
-          redirect: "error",
+          // 目前的 Workers 相容性日期尚未預設支援 redirect: "error"，會在
+          // 請求送出前拋錯。manual 不追隨轉址；下方會將 3xx 當作失敗停止，
+          // 因此仍不會把 GitHub 憑證送往重新導向目的地。
+          redirect: "manual",
         });
         if (response.status === 200 && method === "GET") {
           // 成功回應也可能剛好耗盡額度；本輪停止後續查詢與 POST，不再碰下一次請求。

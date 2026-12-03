@@ -20,6 +20,8 @@
 
 `compatibility_date` 目前固定為 `2026-12-03`。首次部署時台灣已是 2026-12-04，但 Cloudflare 的 UTC 日期仍為 12/03，因此平台拒絕 `2026-12-04`；調整時不能直接以本機日期填入平台尚未接受的未來日期。此欄位控制執行環境相容行為，不改變 Cron 的 UTC 時區，也不需要每天更新。
 
+GitHub 請求使用 `redirect: "manual"`，收到 3xx 時由既有非成功回應處理停止，不跟隨 `Location`，避免將憑證轉送。此相容性日期尚未預設支援 `redirect: "error"`，直接使用會在送出請求前失敗；不能只以 Node.js mock 測試推定 Workers 執行環境也支援。[Workers Request 相容性說明](https://developers.cloudflare.com/workers/runtime-apis/request/)
+
 | 名稱 | 預設值／用途 |
 | --- | --- |
 | `GITHUB_REPOSITORY` | `Kantai235/Final-Fantasy-XIV-Ranking-for-TC` |

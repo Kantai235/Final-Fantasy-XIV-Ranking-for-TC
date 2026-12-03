@@ -91,6 +91,10 @@ test("閒置且超過三十分鐘才送出一次帶 UTC tick 的 dispatch", asyn
     assert.equal(url.searchParams.has("created"), false);
   }
   assert.equal(h.requests.filter(request => request.url.searchParams.get("per_page") === "5").length, 2);
+  // 此相容性日期尚未支援 redirect:error；所有 GET 與最後的 POST 都必須
+  // 明確使用 manual，讓 Workers 可送出請求，又不把憑證帶往 Location。
+  assert.ok(h.requests.some(request => request.init.method === "GET"));
+  for (const request of h.requests) assert.equal(request.init.redirect, "manual");
   assert.deepEqual(h.events(), ["dispatched"]);
   assert.equal(h.logs.at(-1)?.record.run_id, 456);
 });
@@ -373,14 +377,42 @@ test("過舊或非法 tick 不追補，避免舊 invocation 與下一輪重疊",
   }
 });
 
-test("授權 header 不轉送重新導向，所有日誌都排除 token 與外部 body", async () => {
+test("GET 302 即使提供 Location 仍立即停止，不追隨也不 dispatch", async () => {
   const h = harness((_url, _init, number) => number === 1 ? new Response(TOKEN, {
     status: 302, headers: { location: "https://unexpected.example/" },
   }) : undefined);
   await h.execute();
-  assert.equal(h.requests[0]?.init.redirect, "error");
+  assert.equal(h.requests.length, 1);
+  assert.equal(h.requests[0]?.init.method, "GET");
+  assert.equal(h.requests[0]?.init.redirect, "manual");
+  assert.equal(h.requests[0]?.url.hostname, "api.github.com");
   assert.equal(h.posts().length, 0);
+  assert.deepEqual(h.sleeps, []);
+  assert.deepEqual(h.events(), ["api_error"]);
+  assert.equal(h.logs[0]?.record.error_code, "http_error");
+  assert.equal(h.logs[0]?.record.http_status, 302);
   assert.equal(JSON.stringify(h.logs).includes(TOKEN), false);
+});
+
+test("POST 重新導向不追隨 Location、不重送且不宣稱觸發成功", async () => {
+  for (const status of [302, 307, 308]) {
+    const h = harness((_url, init) => init.method === "POST" ? new Response(TOKEN, {
+      status, headers: { location: "https://unexpected.example/dispatches" },
+    }) : undefined);
+    await h.execute();
+    assert.equal(h.posts().length, 1);
+    assert.equal(h.requests.length, 9);
+    assert.equal(h.requests.at(-1)?.init.method, "POST");
+    for (const request of h.requests) {
+      assert.equal(request.init.redirect, "manual");
+      assert.equal(request.url.hostname, "api.github.com");
+    }
+    assert.deepEqual(h.sleeps, []);
+    assert.deepEqual(h.events(), ["api_error"]);
+    assert.equal(h.logs[0]?.record.error_code, "http_error");
+    assert.equal(h.logs[0]?.record.http_status, status);
+    assert.equal(JSON.stringify(h.logs).includes(TOKEN), false);
+  }
 });
 
 test("只有 scheduled handler，不公開 HTTP 且不宣告 Free 不支援的付費 CPU 設定", () => {
