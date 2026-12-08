@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -8,9 +9,11 @@ import {
   buildIndexedReportSet,
   buildMalformedMessageRepairRanges,
   buildReportStatusesByCode,
+  buildReportVisibilityChecksByCode,
   buildUpdateRanges,
   canonicalizeQueueHeaders,
 } from "./complete_fflogs_refresh_queue.mjs";
+import { rowsToObjects as readQueueRows, selectQueuedReportRequests } from "./read_fflogs_refresh_queue.mjs";
 
 const TEMP_PREFIX = "fflogs-refresh-queue-";
 const SHEET_NAME = "pending";
@@ -29,7 +32,196 @@ function updateValue(updates, cell) {
   return update?.values?.[0]?.[0];
 }
 
+function testQueueSelection() {
+  const rows = readQueueRows([
+    ["report_code", "status", "requested_action"],
+    ["Visibility123", "queued", "review_existing_visibility"],
+    ["Visibility123", "retry", "review_existing_visibility"],
+    ["NewReport123", "pending", "queue_missing"],
+    ["FullRetry123", "retry", "retry_existing"],
+    ["Finished123", "done", "review_existing_visibility"],
+    ["HiddenDone123", "hidden", "review_existing_visibility"],
+    ["bad/code", "queued", "queue_missing"],
+    ["a:LaterReview123", "queued", " REVIEW_EXISTING_VISIBILITY "],
+  ]);
+  const selected = selectQueuedReportRequests(rows, 4, ["ExtraCode123", "ExtraCode123"]);
+  assert.deepEqual(selected.codes, ["ExtraCode123", "Visibility123", "NewReport123", "FullRetry123"]);
+  assert.deepEqual(selected.retryReportCodes, ["ExtraCode123", "NewReport123", "FullRetry123"]);
+  assert.deepEqual(selected.visibilityReviewReportCodes, ["Visibility123"], "公開狀態重查不得混入一般完整深查名單");
+
+  const allSelected = selectQueuedReportRequests(rows, 50);
+  assert.deepEqual(allSelected.visibilityReviewReportCodes, ["Visibility123", "LaterReview123"]);
+  assert.deepEqual(allSelected.retryReportCodes, ["NewReport123", "FullRetry123"]);
+  assert.deepEqual(selectQueuedReportRequests(rows, 1, ["Visibility123"]), {
+    codes: ["Visibility123"],
+    retryReportCodes: ["Visibility123"],
+    visibilityReviewReportCodes: ["Visibility123"],
+  }, "同代碼的人工完整重抓與可見度重查應保留兩種明確要求，但只計一份名額");
+
+  const manyRows = Array.from({ length: 60 }, (_value, index) => ({
+    report_code: `ReportCode${String(index).padStart(3, "0")}`,
+    status: "queued",
+    requested_action: index % 2 ? "review_existing_visibility" : "queue_missing",
+  })).flatMap((row) => [row, { ...row }]);
+  const limited = selectQueuedReportRequests(manyRows);
+  assert.equal(limited.codes.length, 50, "預設上限必須在兩類聯集去重後計算");
+  assert.equal(limited.retryReportCodes.length, 25);
+  assert.equal(limited.visibilityReviewReportCodes.length, 25);
+  assert.equal(limited.codes.at(-1), "ReportCode049", "重複 Sheet 列不得提早耗盡額度");
+}
+
+function testImportsHaveNoSideEffects() {
+  for (const script of ["read_fflogs_refresh_queue.mjs", "complete_fflogs_refresh_queue.mjs"]) {
+    const result = spawnSync(process.execPath, ["--input-type=module", "-e", `await import(${JSON.stringify(new URL(script, import.meta.url).href)});`], {
+      encoding: "utf8",
+      // 若匯入誤執行 main，這份刻意無效的測試設定會立即失敗，不會連線正式 Sheet。
+      env: { ...process.env, GOOGLE_SHEETS_SERVICE_ACCOUNT_JSON: "無效的測試 JSON" },
+    });
+    assert.equal(result.status, 0, `${script} 匯入不得執行主程式：${result.stderr}`);
+    assert.equal(result.stdout, "", `${script} 匯入不應產生工作流程輸出`);
+  }
+}
+
+function testFreshCompletionEvidence() {
+  const fixtures = [
+    { code: "ReviewHidden123", result: "hidden", index: "hidden", expected: "hidden" },
+    { code: "ReviewPublic123", result: "public", index: "public", expected: "done" },
+    { code: "ReviewStaleHidden123", result: "hidden", index: "hidden", stale: true },
+    { code: "ReviewStalePublic123", result: "public", index: "public", stale: true },
+    { code: "ReviewUnknown123", result: "unknown", index: "public" },
+    { code: "ReviewFailed123", result: "failed", index: "public" },
+    { code: "ReviewNoResult123", index: "public" },
+    { code: "ReviewNoTime123", result: "hidden", index: "hidden", missingCheckTime: true },
+    { code: "ReviewNoRequest123", result: "hidden", index: "hidden", missingRequestTime: true },
+    { code: "ReviewNotBuilt123", result: "hidden", index: "public" },
+    { code: "ReviewSourceOnly123", result: "public", index: "source" },
+    { code: "ReviewHiddenSource123", result: "public", index: "hidden" },
+    { code: "ReviewNoClear123", checkpoint: "skipped_no_clear" },
+    { code: "ReviewNoPlayers123", checkpoint: "skipped_no_traditional_chinese_players" },
+    { code: "ReviewIntegrity123", result: "public", index: "integrity" },
+    { code: "ReviewLateRequest123", result: "public", index: "public", lateRequest: true },
+    { code: "RetryFresh123", action: "retry_existing", checkpoint: "saved", index: "source", expected: "done" },
+    { code: "RetryStale123", action: "retry_existing", checkpoint: "saved", index: "public", stale: true },
+    { code: "RetryNotRun123", action: "retry_existing", index: "public" },
+    { code: "RetryLateRequest123", action: "retry_existing", checkpoint: "saved", index: "public", lateRequest: true },
+    { code: "RetryNoPlayers123", action: "retry_existing", checkpoint: "skipped_no_traditional_chinese_players", index: "public", oldSaved: true },
+    { code: "RetryNoPlayerSource123", action: "retry_existing", checkpoint: "skipped_no_traditional_chinese_players", expected: "not_eligible_no_traditional_chinese_players" },
+    { code: "RetryNoClear123", action: "retry_existing", checkpoint: "skipped_no_clear", expected: "not_eligible_no_clear" },
+    { code: "RetryInaccessible123", action: "retry_existing", checkpoint: "skipped_inaccessible", index: "public" },
+    { code: "QueueMissingOld123", action: "queue_missing", index: "source", expected: "done" },
+  ];
+  const state = { report_visibility_checks: {}, encounters: { fixture: { checked_reports: {}, processed_reports: {} } } };
+  const rows = [];
+  const indexedReportCodes = new Set();
+  const hiddenReportCodes = new Set();
+  const publicReportCodes = new Set();
+  const integrityBlockedReportCodes = new Set();
+  for (const [index, fixture] of fixtures.entries()) {
+    const checkedAt = fixture.stale ? STALE_PROCESSED_AT : FRESH_PROCESSED_AT;
+    rows.push({
+      _row_number: index + 2,
+      report_code: fixture.code,
+      requested_action: fixture.action || "review_existing_visibility",
+      submitted_at_iso: fixture.missingRequestTime ? "" : REQUESTED_AT_ISO,
+      updated_at_iso: fixture.missingRequestTime ? "" : fixture.lateRequest ? NOW_ISO : REQUESTED_AT_ISO,
+    });
+    if (fixture.result) {
+      state.report_visibility_checks[fixture.code] = {
+        status: fixture.result,
+        ...(fixture.missingCheckTime ? {} : index % 2
+          ? { checked_at_iso: new Date(checkedAt).toISOString() }
+          : { checked_at: checkedAt }),
+      };
+    }
+    if (fixture.checkpoint) {
+      state.encounters.fixture.checked_reports[fixture.code] = { status: fixture.checkpoint, processed_at: checkedAt };
+    }
+    if (fixture.oldSaved) {
+      state.encounters.fixture.processed_reports[fixture.code] = { status: "saved", processed_at: STALE_PROCESSED_AT };
+    }
+    if (["source", "public", "hidden"].includes(fixture.index)) {
+      // 模擬一般收尾集合納入來源，且 includeHidden=true 時也可能包含 hidden report。
+      indexedReportCodes.add(fixture.code);
+    }
+    if (fixture.index === "public") publicReportCodes.add(fixture.code);
+    if (fixture.index === "hidden") hiddenReportCodes.add(fixture.code);
+    if (fixture.index === "integrity") integrityBlockedReportCodes.add(fixture.code);
+  }
+  const updates = buildUpdateRanges({
+    headers: ["report_code", "requested_action", "status", "updated_at_iso", "last_message"],
+    rows,
+    sheetName: SHEET_NAME,
+    nowIso: NOW_ISO,
+    maxRows: 500,
+    indexedReportCodes,
+    hiddenReportCodes,
+    publicReportCodes,
+    integrityBlockedReportCodes,
+    statusesByCode: buildReportStatusesByCode(state, rows.map((row) => row.report_code)),
+    visibilityChecksByCode: buildReportVisibilityChecksByCode(state),
+  });
+  for (const [index, fixture] of fixtures.entries()) {
+    assert.equal(updateValue(updates, `C${index + 2}`), fixture.expected, `${fixture.code} 必須依本次送單後的證據結案`);
+    if (!fixture.expected) {
+      assert.equal(updateValue(updates, `D${index + 2}`), undefined, `${fixture.code} 等待重查時不得改寫送單時間`);
+    }
+  }
+  assert.match(updateValue(updates, "E3"), /重新確認 FFLogs 目前公開可讀/);
+}
+
+function testExistingRetryAcrossEncounters() {
+  const publicCode = "BahamutPublic123";
+  const integrityCode = "BahamutIntegrity123";
+  const codes = [publicCode, integrityCode];
+  const state = {
+    encounters: {
+      savage_m1s: {
+        checked_reports: Object.fromEntries(codes.map((code) => [code, {
+          status: "skipped_no_clear", processed_at: FRESH_PROCESSED_AT,
+        }])),
+      },
+      ultimate_bahamut: {
+        checked_reports: Object.fromEntries(codes.map((code) => [code, {
+          status: "saved", processed_at: STALE_PROCESSED_AT,
+        }])),
+      },
+    },
+  };
+  const options = {
+    headers: ["report_code", "requested_action", "status", "updated_at_iso", "last_message"],
+    rows: codes.map((reportCode, index) => ({
+      _row_number: index + 2,
+      report_code: reportCode,
+      requested_action: "retry_existing",
+      updated_at_iso: REQUESTED_AT_ISO,
+    })),
+    sheetName: SHEET_NAME,
+    nowIso: NOW_ISO,
+    maxRows: 500,
+    indexedReportCodes: new Set([publicCode]),
+    integrityBlockedReportCodes: new Set([integrityCode]),
+  };
+  assert.deepEqual(buildUpdateRanges({
+    ...options,
+    statusesByCode: buildReportStatusesByCode(state, codes),
+  }), [], "其他副本的新 no-clear 不得在真正來源副本尚未重抓時結束既有報告重查");
+
+  for (const code of codes) {
+    state.encounters.ultimate_bahamut.checked_reports[code].processed_at = FRESH_PROCESSED_AT + 1000;
+  }
+  const updates = buildUpdateRanges({
+    ...options,
+    statusesByCode: buildReportStatusesByCode(state, codes),
+  });
+  assert.equal(updateValue(updates, "C2"), "done", "真正來源副本重新保存後才能確認重抓完成");
+  assert.equal(updateValue(updates, "C3"), "review_required_data_integrity", "重新保存後才交付既有完整性複核");
+}
+
 async function main() {
+  testQueueSelection();
+  testImportsHaveNoSideEffects();
+  testFreshCompletionEvidence();
+  testExistingRetryAcrossEncounters();
   const repositoryRoot = await mkdtemp(path.join(os.tmpdir(), TEMP_PREFIX));
   try {
     const rankingsDir = path.join(repositoryRoot, "data", "rankings");
@@ -199,6 +391,8 @@ async function main() {
       encounters: {
         savage_m1s: {
           checked_reports: {
+            ShardOnly123: { status: "saved", processed_at: FRESH_PROCESSED_AT },
+            IntegrityBlocked123: { status: "saved", processed_at: FRESH_PROCESSED_AT },
             NoClear123: { status: "skipped_no_clear", processed_at: FRESH_PROCESSED_AT },
             NoTcOnly123: { status: "skipped_no_traditional_chinese_players", processed_at: FRESH_PROCESSED_AT },
             StaleNoClear123: { status: "skipped_no_clear", processed_at: STALE_PROCESSED_AT },
@@ -254,7 +448,7 @@ async function main() {
     const visibilityReviewUpdates = buildUpdateRanges({
       headers: ["report_code", "requested_action", "status", "updated_at_iso", "last_message"],
       rows: [
-        { _row_number: 6, report_code: "HiddenOnly123", requested_action: "review_existing_visibility" },
+        { _row_number: 6, report_code: "HiddenOnly123", requested_action: "review_existing_visibility", updated_at_iso: REQUESTED_AT_ISO },
         { _row_number: 7, report_code: "HiddenOnly123", requested_action: "queue_missing" },
       ],
       sheetName: SHEET_NAME,
@@ -263,6 +457,9 @@ async function main() {
       indexedReportCodes,
       statusesByCode,
       hiddenReportCodes,
+      visibilityChecksByCode: buildReportVisibilityChecksByCode({
+        report_visibility_checks: { HiddenOnly123: { status: "hidden", checked_at: FRESH_PROCESSED_AT } },
+      }),
     });
     assert.equal(updateValue(visibilityReviewUpdates, "C6"), "hidden");
     assert.match(updateValue(visibilityReviewUpdates, "E6"), /標記為 hidden/);
@@ -327,7 +524,7 @@ async function main() {
     assert.equal(updateValue(messageUpdates, "M7"), "workflow 已送出整份 report 重掃，公開資料已收錄此 report。");
     assert.equal(updateValue(messageUpdates, "M8"), undefined, "非數字的既有訊息不得被覆寫");
 
-    console.log("FFLogs 待收錄名單收尾測試通過。");
+    console.log("FFLogs 待收錄名單分類、送單後查詢證據與收尾測試通過。");
   } finally {
     await rm(repositoryRoot, { recursive: true, force: true });
   }

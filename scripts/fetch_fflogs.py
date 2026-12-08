@@ -107,6 +107,7 @@ FFLogs執行設定預設值: dict[str, Any] = {
     "player_stats_batch_size": 10,
     "excluded_report_codes": [],
     "retry_report_codes": [],
+    "visibility_review_report_codes": [],
     "only_report_codes": [],
 }
 
@@ -848,7 +849,10 @@ def 更新副本掃描進度(狀態: dict[str, Any], 副本設定: dict[str, Any
     即時進度.update(進度)
     即時進度["updated_at"] = 更新時間戳記
     即時進度["updated_at_iso"] = 毫秒轉_iso(更新時間戳記)
-    寫入狀態檔案(狀態)
+    # 進度會在每個淺層時間窗與指定重抓 report 更新；此時只保存主檔與當輪差量，
+    # 避免反覆序列化所有歷史 checked_reports 分片。完整 checkpoint 與收尾仍走
+    # write_state。使用 state_store 原子 writer，寫入失敗時不就地破壞舊主檔。
+    state_store.write_progress_state(狀態檔案路徑, 狀態)
 
 
 def 清除副本掃描進度(狀態: dict[str, Any], 副本設定: dict[str, Any]) -> None:
@@ -1743,7 +1747,9 @@ def post_並重試(
 
     for 第幾次 in range(1, 實際重試次數 + 1):
         try:
+            檢查執行時間預算("FFLogs HTTP 請求")
             使用速率限制器.等待可送出()
+            檢查執行時間預算("FFLogs HTTP 請求")
             回應 = session.post(url, **kwargs)
             最後回應 = 回應
             最後錯誤 = None
@@ -1965,6 +1971,7 @@ def 擷取時間區間報告(
     頁碼 = 1
 
     while 頁碼 <= 報告查詢最大頁數:
+        檢查執行時間預算(f"淺層掃描第 {頁碼} 頁")
         變數 = {
             "startTime": float(起始時間戳記),
             "endTime": float(結束時間戳記),
@@ -2061,6 +2068,7 @@ def 擷取最新報告(
         )
 
     while 目前起點 < 結束時間戳記:
+        檢查執行時間預算(f"{階段名稱}下一個時間窗")
         目前終點 = min(目前起點 + 區間毫秒 - 1, 結束時間戳記)
         print(f"{階段名稱}區間：{毫秒轉_iso(目前起點)} ~ {毫秒轉_iso(目前終點)}")
         if 進度回呼:
@@ -2162,9 +2170,15 @@ def 查詢報告目前狀態(
     # 既有 report 狀態巡檢只需要確認 report 是否還可讀，不重查戰鬥與玩家表格。
     # 這讓 workflow 能用固定 request 預算輪巡舊紀錄，並在 report 轉為不可存取時套用同一套 hidden 標記。
     資料 = 執行_graphql(session, 認證池, 報告狀態查詢, {"code": 報告代碼})
-    報告 = ((資料.get("reportData") or {}).get("report")) or None
-    if not isinstance(報告, dict):
+    報告資料 = 資料.get("reportData")
+    if not isinstance(報告資料, dict) or "report" not in 報告資料:
+        # 不完整的 GraphQL payload 不是下架證據；只有明確 report=null 才代表查無報告。
+        raise FFLogs暫時性API錯誤(f"FFLogs report 狀態回應不完整：{報告代碼}")
+    報告 = 報告資料["report"]
+    if 報告 is None:
         raise FFLogs報告狀態不可存取錯誤(f"FFLogs report 無法讀取或不存在：{報告代碼}")
+    if not isinstance(報告, dict):
+        raise FFLogs暫時性API錯誤(f"FFLogs report 狀態格式不正確：{報告代碼}")
 
     可見度 = str(報告.get("visibility") or "").strip().casefold()
     if 可見度 == "private":
@@ -4093,6 +4107,102 @@ def 更新既有報告狀態巡檢狀態(
         巡檢狀態["last_selected_sort_key"] = 最後排序鍵
 
 
+def 處理指定報告公開狀態申請(
+    session: requests.Session,
+    認證池: FFLogs認證池,
+    狀態: dict[str, Any],
+    處理狀態索引: dict[str, dict[str, Any]],
+    報告代碼清單: list[str],
+) -> dict[str, Any]:
+    """先處理使用者的公開資格申請，成功落地來源後才保存可供 Sheet 結案的證據。"""
+    統計: dict[str, Any] = {
+        "selected_reports": len(set(報告代碼清單)),
+        "checked_reports": 0,
+        "failed_reports": 0,
+        "missing_reports": 0,
+        "hidden_reports_changed": 0,
+        "inaccessible_report_codes": [],
+        "deferred": False,
+        "time_budget_exhausted": False,
+        "error": None,
+    }
+    待寫入副本鍵: set[str] = set()
+    成功結果: dict[str, dict[str, Any]] = {}
+    for 報告代碼 in dict.fromkeys(報告代碼清單):
+        if 報告代碼 in 排除報告代碼:
+            continue
+        命中來源 = {
+            鍵: 內容 for 鍵, 內容 in 處理狀態索引.items()
+            if isinstance((內容["排行榜"].get("reports") or {}).get(報告代碼), dict)
+        }
+        if not 命中來源:
+            統計["missing_reports"] += 1
+            print(f"公開狀態申請找不到既有來源，保留待處理：{報告代碼}")
+            continue
+
+        # 證據時間使用查詢開始時刻，不能讓查詢途中重新送出的申請誤用稍後完成的結果。
+        巡檢時間 = 現在毫秒()
+        不可公開原因: Exception | None = None
+        try:
+            檢查執行時間預算(f"優先公開狀態重查 {報告代碼}")
+            報告 = 查詢報告目前狀態(session, 認證池, 報告代碼)
+            可見度 = str(報告.get("visibility") or "").strip().casefold()
+            if 可見度 == "unlisted":
+                # 與檢查工具一致：知道網址才能存取，不等於允許收錄在公開排行榜。
+                不可公開原因 = FFLogs報告狀態不可存取錯誤("FFLogs report visibility=Unlisted")
+            elif 可見度 != "public":
+                raise FFLogs暫時性API錯誤(f"FFLogs 未明確回傳公開資格：{報告代碼}")
+        except (FFLogs報告存取錯誤, FFLogs報告狀態不可存取錯誤) as 錯誤:
+            不可公開原因 = 錯誤
+        except (FFLogs時間預算耗盡, FFLogs暫時性API錯誤) as 錯誤:
+            統計["deferred"] = True
+            統計["time_budget_exhausted"] = isinstance(錯誤, FFLogs時間預算耗盡)
+            統計["error"] = str(錯誤)
+            print(f"公開狀態申請暫停，未完成申請留待下輪：{錯誤}", file=sys.stderr)
+            break
+        except Exception as 錯誤:
+            統計["failed_reports"] += 1
+            print(f"公開狀態申請檢查失敗，保留待處理 {報告代碼}：{錯誤}", file=sys.stderr)
+            continue
+
+        if 不可公開原因 is not None:
+            統計["inaccessible_report_codes"].append(報告代碼)
+        for 副本鍵, 內容 in 命中來源.items():
+            排行榜 = 內容["排行榜"]
+            if 不可公開原因 is not None:
+                if 報告已標記隱藏(排行榜["reports"][報告代碼]):
+                    continue
+                已變更 = 標記排行榜報告隱藏(
+                    排行榜, 報告代碼, 來源="visibility_review_queue",
+                    詳細原因=str(不可公開原因),
+                )
+                統計["hidden_reports_changed"] += int(已變更)
+            else:
+                # 公開狀態確認不重抓內容，也不擅自解除既有的站務隱藏。
+                已變更 = 標記排行榜報告已巡檢狀態(排行榜, 報告代碼, 巡檢時間=巡檢時間)
+            if 已變更:
+                待寫入副本鍵.add(副本鍵)
+        成功結果[報告代碼] = {
+            "status": "hidden" if 不可公開原因 is not None else "public",
+            "checked_at": 巡檢時間,
+            "checked_at_iso": 毫秒轉_iso(巡檢時間),
+        }
+        統計["checked_reports"] += 1
+        print(f"公開狀態申請已確認：{報告代碼} → {成功結果[報告代碼]['status']}")
+
+    # 同一副本本批只寫一次；包含已停止掃描的歷史副本，並共用 main 的排行榜物件。
+    # 即使後續遇到限流／時間不足，前面成功的結果仍須保存；若來源寫入失敗，則不得
+    # 先把 hidden 成功證據寫進 state，避免收尾腳本提前結案。
+    for 副本鍵 in sorted(待寫入副本鍵):
+        內容 = 處理狀態索引[副本鍵]
+        寫入排行榜檔案(內容["副本設定"], 內容["排行榜"])
+    if 成功結果:
+        狀態.setdefault("report_visibility_checks", {}).update(成功結果)
+        寫入狀態檔案(狀態)
+    統計["checked_report_codes"] = list(成功結果)
+    return 統計
+
+
 def 巡檢指定既有報告狀態(報告代碼: str) -> int:
     """以單一 GraphQL request 更新指定既有 report 的公開資格，不推進任何掃描點。"""
     正規化報告代碼 = str(報告代碼 or "").strip()
@@ -5800,6 +5910,7 @@ def main() -> int:
     認證池 = FFLogs認證池(session, 讀取認證設定())
     副本清單 = 讀取副本設定清單()
     重抓報告代碼, 只處理報告代碼 = 讀取指定報告代碼()
+    公開狀態申請代碼 = 清單設定("visibility_review_report_codes")
     只處理指定報告模式 = bool(只處理報告代碼)
     寫入公開副本清單(副本清單)
 
@@ -5872,6 +5983,9 @@ def main() -> int:
     淺層掃描快取: dict[tuple[int, int, int, int | None], list[dict[str, Any]]] = {}
     本輪報告繁中服檢查快取: dict[str, dict[str, Any]] = {}
     本輪報告完整戰鬥清單快取: dict[str, dict[str, Any]] = {}
+    本輪不可公開報告代碼: set[str] = set()
+    本輪已完成公開狀態申請代碼: set[str] = set()
+    巡檢處理狀態索引: dict[str, dict[str, Any]] | None = None
     延遲掃描候選報告代碼: set[str] = set()
     歷史補查候選額度 = 歷史補查深層候選額度(
         歷史補查深層報告上限,
@@ -6240,10 +6354,11 @@ def main() -> int:
     def 標記所有排行榜不可存取報告隱藏(
         報告代碼: str,
         錯誤: Exception,
-        處理狀態索引: dict[str, dict[str, Any]] | None = None,
+        處理狀態索引: dict[str, dict[str, Any]],
+        待寫入副本鍵: set[str],
     ) -> int:
         變更數量 = 0
-        for 目標處理狀態 in (處理狀態索引 or 副本處理狀態).values():
+        for 副本鍵, 目標處理狀態 in 處理狀態索引.items():
             目標副本設定 = 目標處理狀態["副本設定"]
             排行榜 = 目標處理狀態["排行榜"]
             報告索引 = 排行榜.get("reports") if isinstance(排行榜.get("reports"), dict) else {}
@@ -6258,11 +6373,25 @@ def main() -> int:
                 來源="existing_report_status_check",
                 詳細原因=str(錯誤),
             ):
-                寫入排行榜檔案(目標副本設定, 排行榜)
+                待寫入副本鍵.add(副本鍵)
                 變更數量 += 1
                 print(f"{目標副本設定['name']} 巡檢發現 report 無法存取，已標記為隱藏：{報告代碼}")
 
         return 變更數量
+
+    def 取得巡檢處理狀態索引() -> dict[str, dict[str, Any]]:
+        nonlocal 巡檢處理狀態索引
+        if 巡檢處理狀態索引 is None:
+            # 與一般掃描共用已載入物件，避免後續批次寫入沖掉剛確認的 hidden。
+            巡檢處理狀態索引 = dict(副本處理狀態)
+            for 巡檢副本設定 in 讀取全部有效副本設定清單():
+                巡檢副本鍵值 = 巡檢副本設定["key"]
+                if 巡檢副本鍵值 not in 巡檢處理狀態索引:
+                    巡檢處理狀態索引[巡檢副本鍵值] = {
+                        "副本設定": 巡檢副本設定,
+                        "排行榜": 讀取排行榜檔案(巡檢副本設定),
+                    }
+        return 巡檢處理狀態索引
 
     def 執行既有報告狀態巡檢() -> dict[str, Any]:
         統計 = {
@@ -6289,25 +6418,17 @@ def main() -> int:
             統計["skipped_reason"] = "manual_report_mode"
             return 統計
 
-        巡檢副本清單 = 讀取全部有效副本設定清單()
-        巡檢處理狀態索引 = {
-            副本鍵值: 處理狀態
-            for 副本鍵值, 處理狀態 in 副本處理狀態.items()
-        }
-        for 巡檢副本設定 in 巡檢副本清單:
-            巡檢副本鍵值 = 巡檢副本設定["key"]
-            if 巡檢副本鍵值 in 巡檢處理狀態索引:
-                continue
-            巡檢處理狀態索引[巡檢副本鍵值] = {
-                "副本設定": 巡檢副本設定,
-                "排行榜": 讀取排行榜檔案(巡檢副本設定),
-            }
-
+        巡檢處理狀態索引 = 取得巡檢處理狀態索引()
+        巡檢副本清單 = [項["副本設定"] for 項 in 巡檢處理狀態索引.values()]
         排行榜索引 = {
             副本鍵值: 處理狀態["排行榜"]
             for 副本鍵值, 處理狀態 in 巡檢處理狀態索引.items()
         }
         候選列表 = 建立既有報告狀態巡檢候選(巡檢副本清單, 排行榜索引)
+        候選列表 = [
+            候選 for 候選 in 候選列表
+            if 候選["report_code"] not in 本輪已完成公開狀態申請代碼
+        ]
         選取列表, 選取狀態 = 選取既有報告狀態巡檢批次(候選列表, 狀態, 既有報告狀態巡檢上限)
         統計.update(選取狀態)
         統計["selected_reports"] = len(選取列表)
@@ -6324,7 +6445,7 @@ def main() -> int:
         查詢結果快取: dict[str, Exception | None] = {}
         已查詢代碼: set[str] = set()
         不可存取代碼: set[str] = set()
-        巡檢時間已更新副本鍵: set[str] = set()
+        巡檢待寫入副本鍵: set[str] = set()
         最後排序鍵: list[Any] | None = None
 
         def 標記所有排行榜報告已巡檢狀態(報告代碼: str) -> int:
@@ -6337,7 +6458,7 @@ def main() -> int:
                     報告代碼,
                     巡檢時間=巡檢時間,
                 ):
-                    巡檢時間已更新副本鍵.add(副本鍵值)
+                    巡檢待寫入副本鍵.add(副本鍵值)
                     已更新數量 += 1
             return 已更新數量
 
@@ -6345,6 +6466,7 @@ def main() -> int:
             報告代碼 = 候選["report_code"]
             if 報告代碼 not in 查詢結果快取:
                 try:
+                    檢查執行時間預算(f"既有 report 狀態巡檢 {報告代碼}")
                     查詢報告目前狀態(session, 認證池, 報告代碼)
                     查詢結果快取[報告代碼] = None
                 except (FFLogs報告存取錯誤, FFLogs報告狀態不可存取錯誤) as 錯誤:
@@ -6354,22 +6476,33 @@ def main() -> int:
                     統計["error"] = str(錯誤)
                     print(f"既有 report 狀態巡檢因 FFLogs 暫時性錯誤暫停：{錯誤}", file=sys.stderr)
                     break
-                except FFLogs時間預算耗盡:
-                    raise
+                except FFLogs時間預算耗盡 as 錯誤:
+                    # 批次內中斷仍落地前面成功的巡檢，不能讓收尾失去已完成的結果。
+                    統計["deferred"] = True
+                    統計["time_budget_exhausted"] = True
+                    統計["error"] = str(錯誤)
+                    break
                 except Exception as 錯誤:
-                    查詢結果快取[報告代碼] = None
+                    查詢結果快取[報告代碼] = 錯誤
                     統計["failed_reports"] += 1
                     print(f"既有 report 狀態巡檢檢查 {報告代碼} 時失敗：{錯誤}", file=sys.stderr)
+                    continue
                 已查詢代碼.add(報告代碼)
 
             錯誤 = 查詢結果快取[報告代碼]
+            if 錯誤 is not None and not isinstance(
+                錯誤, (FFLogs報告存取錯誤, FFLogs報告狀態不可存取錯誤)
+            ):
+                continue
             if 錯誤 is not None:
                 統計["inaccessible_reports"] += 1
                 不可存取代碼.add(報告代碼)
+                本輪不可公開報告代碼.add(報告代碼)
                 統計["hidden_reports_changed"] += 標記所有排行榜不可存取報告隱藏(
                     報告代碼,
                     錯誤,
                     巡檢處理狀態索引,
+                    巡檢待寫入副本鍵,
                 )
             else:
                 統計["status_check_timestamps_updated"] += 標記所有排行榜報告已巡檢狀態(
@@ -6379,7 +6512,7 @@ def main() -> int:
             統計["checked_reports"] += 1
             最後排序鍵 = list(候選["sort_key"])
 
-        for 副本鍵值 in sorted(巡檢時間已更新副本鍵):
+        for 副本鍵值 in sorted(巡檢待寫入副本鍵):
             目標處理狀態 = 巡檢處理狀態索引[副本鍵值]
             寫入排行榜檔案(目標處理狀態["副本設定"], 目標處理狀態["排行榜"])
 
@@ -6443,10 +6576,25 @@ def main() -> int:
             file=sys.stderr,
         )
 
-    for 副本設定 in 副本清單:
-        if 時間預算耗盡:
-            break
+    # 使用者申請及固定額度例行巡檢優先執行，避免大量歷史掃描每輪都耗盡時間，
+    # 讓已轉 Private 的舊紀錄長期停留在公開榜單。這兩段都不推進副本掃描點。
+    公開狀態申請統計 = 處理指定報告公開狀態申請(
+        session, 認證池, 狀態,
+        取得巡檢處理狀態索引() if 公開狀態申請代碼 else {},
+        公開狀態申請代碼,
+    )
+    本輪不可公開報告代碼.update(公開狀態申請統計["inaccessible_report_codes"])
+    本輪已完成公開狀態申請代碼.update(公開狀態申請統計["checked_report_codes"])
+    既有報告狀態巡檢統計 = 執行既有報告狀態巡檢()
 
+    for 副本設定 in 副本清單:
+        try:
+            檢查執行時間預算(f"{副本設定['name']} 準備掃描")
+        except FFLogs時間預算耗盡 as 錯誤:
+            # 優先巡檢可能用完本輪預算；尚未開始掃描時不能用新階段清掉上輪游標。
+            原進度 = ((狀態.get("encounters") or {}).get(副本設定["key"]) or {}).get("active_scan") or {}
+            延後副本至下輪時間預算(副本設定, 錯誤, stage=原進度.get("stage") or "準備掃描")
+            break
         目前處理狀態 = 副本處理狀態[副本設定["key"]]
         原始副本狀態 = (狀態.get("encounters") or {}).get(副本設定["key"]) or {}
         原始即時進度 = 原始副本狀態.get("active_scan") if isinstance(原始副本狀態, dict) else None
@@ -6778,6 +6926,10 @@ def main() -> int:
             start=深層處理起始索引 + 1,
         ):
             報告代碼 = 報告["code"]
+            if 報告代碼 in 本輪不可公開報告代碼:
+                # 本輪優先巡檢已確認不能公開；即使 queue 同時要求完整重抓，也不能
+                # 讓 client-credentials 可讀的 private 內容覆蓋前面剛保存的 hidden。
+                continue
             進度文字 = f"({報告序號}/{總報告數量})"
             強制重抓 = 報告代碼 in 重抓報告代碼 or 報告代碼 in 只處理報告代碼
             目前深層進度 = {
@@ -6823,7 +6975,6 @@ def main() -> int:
                     副本設定,
                     **目前深層進度,
                 )
-                標記狀態已寫入()
 
             輸出已處理略過摘要()
             if 目前副本已處理:
@@ -7018,49 +7169,6 @@ def main() -> int:
             break
         已完成副本清單.append(副本設定)
 
-    if 時間預算耗盡:
-        既有報告狀態巡檢統計 = {
-            "enabled": 既有報告狀態巡檢已啟用,
-            "limit": 既有報告狀態巡檢上限,
-            "candidate_reports": 0,
-            "selected_reports": 0,
-            "checked_reports": 0,
-            "unique_codes_checked": 0,
-            "inaccessible_reports": 0,
-            "unique_inaccessible_codes": 0,
-            "hidden_reports_changed": 0,
-            "failed_reports": 0,
-            "wrapped": False,
-            "deferred": True,
-            "error": 時間預算錯誤文字,
-            "skipped_reason": "time_budget_exhausted",
-        }
-        print("已略過既有 report 狀態巡檢，保留 workflow 剩餘時間給資料建置與 commit。")
-    else:
-        try:
-            檢查執行時間預算("既有 report 狀態巡檢")
-            既有報告狀態巡檢統計 = 執行既有報告狀態巡檢()
-        except FFLogs時間預算耗盡 as 錯誤:
-            時間預算耗盡 = True
-            時間預算錯誤文字 = str(錯誤)
-            既有報告狀態巡檢統計 = {
-                "enabled": 既有報告狀態巡檢已啟用,
-                "limit": 既有報告狀態巡檢上限,
-                "candidate_reports": 0,
-                "selected_reports": 0,
-                "checked_reports": 0,
-                "unique_codes_checked": 0,
-                "inaccessible_reports": 0,
-                "unique_inaccessible_codes": 0,
-                "hidden_reports_changed": 0,
-                "failed_reports": 0,
-                "wrapped": False,
-                "deferred": True,
-                "error": 時間預算錯誤文字,
-                "skipped_reason": "time_budget_exhausted",
-            }
-            print("已略過既有 report 狀態巡檢，保留 workflow 剩餘時間給資料建置與 commit。")
-
     副本統計: dict[str, Any] = {}
     for 副本設定 in 副本清單:
         處理狀態 = 副本處理狀態[副本設定["key"]]
@@ -7130,9 +7238,10 @@ def main() -> int:
         "scan_deferred_encounters": len(延後副本鍵值),
         "fetch_gcd_coverage": 即時GCD統計,
         "existing_report_status_check": 既有報告狀態巡檢統計,
+        "visibility_review": 公開狀態申請統計,
     }
     if 只處理指定報告模式:
-        if 總失敗報告數量 == 0:
+        if 總失敗報告數量 == 0 and not 時間預算耗盡 and not 延後副本鍵值:
             for 副本設定 in 副本清單:
                 清除副本掃描進度(狀態, 副本設定)
         狀態["last_manual_run_at"] = 掃描結束時間戳記
@@ -7169,6 +7278,9 @@ def main() -> int:
             f"{總失敗報告數量} 份報告失敗，掃描點維持不變。"
         )
         print(f"指定報告有 {總失敗報告數量} 份處理失敗，請稍後或改到其他網路環境續跑。", file=sys.stderr)
+        return 1
+    if 只處理指定報告模式 and (時間預算耗盡 or 延後副本鍵值):
+        print("指定報告尚未全部完成，已保存來源與續跑進度，請於下輪繼續。", file=sys.stderr)
         return 1
     if 只處理指定報告模式:
         print(f"完成：寫入或更新 {總新增或更新數量} 筆排行榜成績，掃描點維持不變。")

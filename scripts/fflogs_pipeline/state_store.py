@@ -152,8 +152,17 @@ def build_state_storage(state_path: Path, state: dict[str, Any]) -> dict[Path, A
 def _write_compact_json(path: Path, content: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary_path = path.with_name(f".{path.name}.{os.getpid()}.{time.time_ns()}.tmp")
-    temporary_path.write_bytes(compact_json_bytes(content))
-    os.replace(temporary_path, path)
+    try:
+        temporary_path.write_bytes(compact_json_bytes(content))
+        os.replace(temporary_path, path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
+
+
+def _written_size(path: Path, content: Any) -> int:
+    # 正式 writer 已經完成一次 JSON 序列化；讀檔案大小即可，避免為了統計再編碼
+    # 數十 MiB 的分片。未真正落地的測試 writer 仍可取得原有的預估大小回傳值。
+    return path.stat().st_size if path.is_file() else len(compact_json_bytes(content))
 
 
 def write_state(state_path: Path, state: dict[str, Any], *, write_json: JsonWriter | None = None) -> dict[Path, int]:
@@ -164,8 +173,86 @@ def write_state(state_path: Path, state: dict[str, Any], *, write_json: JsonWrit
     sizes: dict[Path, int] = {}
     for path, content in payloads.items():
         writer(path, content)
-        sizes[path] = len(compact_json_bytes(content))
+        sizes[path] = _written_size(path, content)
     return sizes
+
+
+def write_progress_state(
+    state_path: Path,
+    state: dict[str, Any],
+    *,
+    write_json: JsonWriter | None = None,
+) -> dict[Path, int]:
+    """只寫主檔進度及本輪 checkpoint 差量，不重寫既有 checked_reports 分片。
+
+    呼叫端必須使用 load_state 載入完整狀態；新增或替換 checked_reports 紀錄時，
+    必須同步寫入 processed_reports，與 fetch_fflogs.標記報告處理狀態 的契約一致。
+    任意只修改 checked_reports 的維護工作，以及清除 processed_reports 或推進
+    完成掃描點的收尾，仍須使用 write_state 完整落地。
+    """
+    if not isinstance(state, dict):
+        raise RuntimeError("狀態資料必須是 JSON 物件。")
+
+    stored_state = read_json(state_path, {})
+    if not isinstance(stored_state, dict):
+        raise RuntimeError(f"狀態檔必須是 JSON 物件：{state_path}")
+    stored_encounters = stored_state.get("encounters")
+    if not isinstance(stored_encounters, dict):
+        stored_encounters = {}
+    storage_initialized = stored_state.get(CHECKED_REPORTS_STORAGE_FIELD) == {
+        "format": CHECKED_REPORTS_STORAGE_FORMAT,
+        "path": CHECKED_REPORTS_DIRECTORY,
+    }
+
+    main_state = dict(state)
+    encounters = state.get("encounters")
+    if isinstance(encounters, dict):
+        main_encounters: dict[str, Any] = {}
+        for encounter_key, encounter_state in encounters.items():
+            if not isinstance(encounter_key, str) or not isinstance(encounter_state, dict):
+                main_encounters[str(encounter_key)] = encounter_state
+                continue
+
+            main_encounter_state = dict(encounter_state)
+            checked_reports = main_encounter_state.pop("checked_reports", None)
+            stored_encounter = stored_encounters.get(encounter_key)
+            shard_path = checked_reports_shard_path(state_path, encounter_key)
+            has_stored_shard = (
+                storage_initialized
+                and isinstance(stored_encounter, dict)
+                and shard_path.is_file()
+            )
+            if not has_stored_shard:
+                # 首次執行、舊版 inline 或新副本尚未產生分片時，主檔仍是唯一副本。
+                # 不可因記憶體宣告了 storage marker，或路徑剛好有檔案，就移除歷史。
+                if isinstance(checked_reports, dict):
+                    main_encounter_state["checked_reports"] = checked_reports
+            else:
+                # processed_reports 只涵蓋本輪 checkpoint；主檔的既有 inline 差量
+                # 也必須保留，否則重啟後的下一次進度更新可能刪掉尚未搬入分片的紀錄。
+                processed_reports = encounter_state.get("processed_reports")
+                pending_reports: dict[str, Any] = {}
+                if isinstance(processed_reports, dict):
+                    for report_code, processed_record in processed_reports.items():
+                        pending_reports[report_code] = (
+                            _merge_record(processed_record, checked_reports[report_code])
+                            if isinstance(checked_reports, dict) and report_code in checked_reports
+                            else processed_record
+                        )
+                inline_reports = merge_checked_reports(
+                    stored_encounter.get("checked_reports"),
+                    pending_reports,
+                )
+                if inline_reports:
+                    main_encounter_state["checked_reports"] = inline_reports
+            main_encounters[encounter_key] = main_encounter_state
+        main_state["encounters"] = main_encounters
+
+    # 只原子替換小型主檔。若替換失敗，舊主檔與全部分片仍維持原樣；完整 checkpoint
+    # writer 日後會將差量併回分片，成功後才從主檔移除 inline 紀錄。
+    writer = write_json or _write_compact_json
+    writer(state_path, main_state)
+    return {state_path: _written_size(state_path, main_state)}
 
 
 def state_storage_sizes(state_path: Path, state: dict[str, Any]) -> dict[Path, int]:

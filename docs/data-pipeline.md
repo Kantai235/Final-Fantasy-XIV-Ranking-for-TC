@@ -30,11 +30,21 @@
 
    「查詢公開狀態」按鈕會使用 `apps-script/fflogs-report-status/` 的 Apps Script Web App。它只以受保護的 FFLogs OAuth client 查詢單一 report 的 `visibility` 與 `archiveStatus`，並回傳公開可讀、不可存取或暫時性錯誤；它不判斷 report 是否符合排行榜收錄條件，也不寫入 `data/rankings/`、`data/state.json` 或公開 JSON。
 
-   正式資料管線另會輕量巡檢既有 report 的可見度。巡檢會先以 report code 去重，將沒有 `report_status_checked_at` 的新近 report 優先送出，再以最久未巡檢的 report 輪替；因此固定小額度不會被大量舊報告卡住。FFLogs 回傳 `visibility=Private`、找不到 report 或 `archiveStatus.isAccessible=false` 時，管線只在來源分片標記 `report_hidden` 與原因，後續公開建置自然排除該紀錄，仍可在 hidden delta 保留稽核線索。
+   正式資料管線會在一般副本掃描前，先處理待處理名單的公開狀態重查，再執行既有 report 的例行可見度巡檢。例行巡檢先以 report code 去重，優先選取沒有 `report_status_checked_at` 的新近 report，再以最久未巡檢的 report 輪替。例行巡檢遇到 Private、明確找不到 report、無權限或 `archiveStatus.isAccessible=false` 時，會在來源分片標記 `report_hidden` 與原因；Unlisted 額外判定只套用於指定的公開狀態重查。後續公開建置排除隱藏紀錄，歷史內容與 hidden delta 稽核線索仍保留。暫時性或未知錯誤不能當成隱藏成功。
 
-   若 report 已 Public 且 FFLogs API 可讀，使用者可送出「加入待收錄名單」或「要求重新排查」。另一個受限例外是：本站公開索引已命中 report，且 Apps Script 明確確認 FFLogs 目前非 Public 或不可讀時，可送出 `review_existing_visibility` 公開狀態重新排查。這不是前端直接隱藏資料；Apps Script 只寫入 report code，正式 workflow 仍會在下一輪以受保護 client 完整確認。若仍不可存取，`fetch_fflogs.py` 才會在來源分片標記 hidden。即使使用者貼上的網址含有 `fight` 參數，待處理名單也只以 report code 為單位。workflow 會在 `fetch_fflogs.py` 前執行 `scripts/read_fflogs_refresh_queue.mjs`，透過 Google Sheets API 讀取 `status=queued|pending|retry` 的列，合併成 `FFLOGS_RETRY_REPORT_CODES`，讓下一輪候選穿透已處理快取並完整重掃整份 report。
+   若 report 已 Public 且 FFLogs API 可讀，使用者可送出「加入待收錄名單」或「要求重新排查」。本站公開索引已命中，且 Apps Script 明確確認 FFLogs 目前非 Public 或不可讀時，則可送出 `review_existing_visibility` 公開狀態重查。Apps Script 只登記申請，實際來源標記仍由 `fetch_fflogs.py` 透過受保護 client 確認。即使網址帶有 `fight`，申請仍以整份 report code 為單位。
 
-   `npm run build:user-data` 重新產生 `public/data/report_status_index.json` 與 hidden delta 後，workflow 會執行 `scripts/complete_fflogs_refresh_queue.mjs`。此腳本不刪除 Sheet 列，而是以 report code 為單位，把公開索引、`data/rankings/*.json` 的 `ranking_entries[].source_reports`，以及公開 report 分片中的命中列標記為 `status=done`；分片是 reports -> fights -> players 的權威來源，因此即使該 report 的玩家成績未成為排行榜代表列，只要至少有一場通過公開完整性規則，仍會正確結束待收錄流程。若分片內所有 fight 都因缺少、過舊、未知或未通過目前相容的 `data_integrity` 判定而被隱藏，則改標記為 `review_required_data_integrity`，交由站務複核，不會向申請者誤報已公開。`review_existing_visibility` 則只在 hidden delta 索引命中時標記為 `hidden`，避免把前端的即時結果或暫時性錯誤誤當成移除成功。若 `data/state.json` 已確認 `skipped_no_clear` 或 `skipped_no_traditional_chinese_players`，則只有 checkpoint 的 `processed_at` 不早於 Sheet 列的 `updated_at_iso` 時，才分別標記為 `not_eligible_no_clear` 或 `not_eligible_no_traditional_chinese_players`，並寫入可讀原因；這項時間檢查可避免使用者在長時間 workflow 執行途中重新送單時，被前一輪的舊結論提前關閉。收尾也會校正 A:N 的固定欄位標題，並只針對純數字的既有 `last_message` 依已知終止結果補回可讀訊息；這些是待處理申請的終止狀態，資料管線本身對近期 `skipped_no_clear` report 的 24 小時重試規則仍照常生效。此流程不再檢查或等待指定 fight，避免把待處理名單誤用成單場補抓。
+   workflow 在抓取前執行 `scripts/read_fflogs_refresh_queue.mjs`，讀取 `status=queued|pending|retry` 的列並依動作分類：`review_existing_visibility` 寫入 `FFLOGS_VISIBILITY_REVIEW_REPORT_CODES`，只查詢可見度與封存存取狀態；`queue_missing`、`retry_existing` 及人工額外代碼寫入 `FFLOGS_RETRY_REPORT_CODES`，維持穿透快取、完整重抓 report 的流程。兩類共用去重後的代碼上限，預設 50；同代碼同時明確要求兩種動作時只計一份名額，但兩種動作都保留。
+
+   指定的可見度重查成功後，`data/state.json.report_visibility_checks[report_code]` 保存 `status=public|hidden`、毫秒 `checked_at` 與 `checked_at_iso`，時間採該次查詢開始時刻。只有 Public 且可存取才記為 `public`；Private、Unlisted、明確找不到 report、無權限或封存不可存取才記為 `hidden`。暫時性、未知可見度或其他未知失敗不更新成功時間，避免舊索引被誤當成本次重查結果。Public 查詢只更新巡檢時間，不自動清除既有 `report_hidden`；若重建後仍未命中公開索引，申請維持待處理並交由站務確認。
+
+   `npm run build:user-data` 重新產生公開與 hidden 狀態索引後，workflow 執行 `scripts/complete_fflogs_refresh_queue.mjs`，保留 Sheet 歷史列並依證據結案：
+
+   - `review_existing_visibility` 必須有不早於本次送單時間的成功可見度紀錄。`hidden` 結果須同時命中 hidden 索引才標為 `status=hidden`；`public` 結果須命中純公開索引才標為 `done`。舊公開索引、來源分片、未知結果、完整性隱藏、no-clear 或無繁中服玩家 checkpoint 均不能單獨結束這類申請。
+   - `retry_existing` 必須有送單後的 `saved` checkpoint，才可依公開索引、`ranking_entries[].source_reports` 或公開 report 分片判定已收錄；若同次保存結果仍受歷史戰鬥完整性規則隱藏，則標為 `review_required_data_integrity`。已有公開或完整性來源卻沒有新 `saved` 時，維持待處理，不能讓其他副本的新 no-clear 或無繁中服玩家 checkpoint 提前結案。
+   - `queue_missing` 保留既有來源判定：公開索引、`source_reports` 或可公開的 report 分片命中即可標為 `done`，不要求該 report 成為排行榜代表列。歷史完整性隱藏則交由站務複核。未命中公開或完整性來源的新收錄／完整重抓若有送單後的 `skipped_no_clear` 或 `skipped_no_traditional_chinese_players` checkpoint，可分別標為 `not_eligible_no_clear` 或 `not_eligible_no_traditional_chinese_players`。
+
+   本次送單時間優先採 Sheet 的 `updated_at_iso`，缺值才退回 `submitted_at_iso`；公開狀態重查與完整重抓若無可解析時間，不能使用年代不明的結果結案。因此在長時間 workflow 執行途中再次送單，也不會被此前完成的查詢提前關閉。收尾仍校正 A:N 固定欄位標題，並只修復純數字的 `last_message`；不刪除列、不等待指定 fight，也不改變資料管線近期 no-clear 的 24 小時重試規則。
 
 3. 驗證資料完整性：
 
@@ -85,7 +95,8 @@ npm run fetch:honey-fans
 | 近期掃描 | `incremental_lookback_hours=24`，讓最近一天的 no-clear / incomplete report 重新深查。 |
 | 延遲掃描 | workflow 預設掃 24-72 小時前的 reports，一般只選 state 與排行榜都沒見過的新 report；UCoB 通關規則重判例外會重查需要更新 `clear_rule_revision` 的既有 report。 |
 | 歷史補查 | workflow 預設每輪掃 1 個 168 小時視窗，最多選入 600 份深層候選，且同一 zone/difficulty 群組最多 150 份，抓回後來才公開或延後匯出的 logs。 |
-| 既有 report 狀態巡檢 | workflow 預設每輪先檢查尚未巡檢的較新 report，再依最久未巡檢順序輪替固定數量，將不可存取 report 標記 hidden。 |
+| 公開狀態重查 | 一般掃描前先處理 `FFLOGS_VISIBILITY_REVIEW_REPORT_CODES`，只確認指定 report 的可見度，不重抓玩家戰鬥資料。 |
+| 既有 report 狀態巡檢 | 公開狀態重查後、一般掃描前執行；優先檢查尚未巡檢的較新 report，再依最久未巡檢順序輪替，workflow 預設 25 份。 |
 | 新 report GCD 即時計算 | workflow 預設查同一場 FFLogs `Casts` graph，只保存 GCD 衍生結果。 |
 | 站務 report 排除 | `excluded_report_codes` 會讓指定 report 從近期、延遲、歷史、手動補抓、公開重建與既有狀態巡檢排除，避免疑似灌水或其他不採計紀錄重新進入排行榜。 |
 
@@ -97,12 +108,16 @@ npm run fetch:honey-fans
 - `FFLOGS_NO_CLEAR_RETRY_HOURS`：`skipped_no_clear` 的近期重試時數，workflow 預設 `24`。
 - `FFLOGS_DELAYED_SCAN_ENABLED`、`FFLOGS_DELAYED_SCAN_RECENT_GAP_HOURS`、`FFLOGS_DELAYED_SCAN_LOOKBACK_HOURS`、`FFLOGS_DELAYED_MAX_DEEP_REPORTS_PER_RUN`：控制 24-72 小時延遲掃描與本輪深查上限。
 - `FFLOGS_HISTORY_SCAN_ENABLED`、`FFLOGS_HISTORY_SCAN_FULL_RUN`、`FFLOGS_HISTORY_SCAN_WINDOW_HOURS`、`FFLOGS_HISTORY_SCAN_WINDOWS_PER_RUN`、`FFLOGS_HISTORY_SCAN_RECENT_GAP_HOURS`、`FFLOGS_HISTORY_MAX_DEEP_REPORTS_PER_RUN`、`FFLOGS_HISTORY_MAX_DEEP_REPORTS_PER_GROUP_PER_RUN`：控制歷史補查輪巡；workflow 預設 `FFLOGS_HISTORY_SCAN_WINDOWS_PER_RUN=1`、`FFLOGS_HISTORY_MAX_DEEP_REPORTS_PER_RUN=600`、`FFLOGS_HISTORY_MAX_DEEP_REPORTS_PER_GROUP_PER_RUN=150`。
-- `FFLOGS_MAX_RUNTIME_SECONDS`、`FFLOGS_RUNTIME_GRACE_SECONDS`：控制 `fetch_fflogs.py` 的可選時間預算；正式 workflow 預設 `6000` / `900`，讓 FFLogs 憑證長冷卻或掃描接近 runner 風險時，腳本保留 `active_scan` 位置並正常收尾，後續資料建置與 commit 仍有時間完成。
-- `FFLOGS_EXISTING_REPORT_STATUS_CHECK_ENABLED`、`FFLOGS_EXISTING_REPORT_STATUS_CHECK_LIMIT`：控制既有 report 狀態巡檢。
+- `FFLOGS_MAX_RUNTIME_SECONDS`、`FFLOGS_RUNTIME_GRACE_SECONDS`：控制 `fetch_fflogs.py` 的可選時間預算；正式 workflow 預設仍為 `6000` / `900` 秒，可由 repository variables 覆寫，遠端當次值不是程式預設。除副本與深層 report 邊界外，淺層時間窗、遞迴分割、分頁及每次 HTTP 請求前也會檢查預算。時間不足時保留 `active_scan` 並正常收尾，不推進未完成副本的掃描點，保留後續資料建置與發布時間。
+- `FFLOGS_VISIBILITY_REVIEW_REPORT_CODES`：待處理名單或站務指定的可見度重查代碼，逗號分隔；在一般掃描前優先查詢。
+- `FFLOGS_RETRY_REPORT_CODES`：新收錄或一般完整重抓代碼，保留原本候選穿透快取流程。
+- `FFLOGS_EXISTING_REPORT_STATUS_CHECK_ENABLED`、`FFLOGS_EXISTING_REPORT_STATUS_CHECK_LIMIT`：控制既有 report 的例行狀態巡檢。
 - `FFLOGS_FETCH_GCD_COVERAGE_ENABLED`、`FFLOGS_FETCH_GCD_COVERAGE_MAX_FIGHTS_PER_RUN`：控制新 report 落地時的 GCD 即時計算。
 - `FFLOGS_RECENT_GCD_BACKFILL_REPORT_LIMIT`：控制 workflow 每輪補最新 GCD 空洞的 report 數；這段不套用 stateful cutoff，預設 `25`，設為 `0` 可暫停。
 
 單次 `fetch_fflogs.py` 執行內，report code 是深層檢查去重單位；`masterData.actors` 的繁中服玩家判斷會寫入本輪記憶體快取，避免同一 report code 來自不同掃描來源時重複打 FFLogs API。
+
+`active_scan` 等頻繁進度更新使用 `scripts/fflogs_pipeline/state_store.py` 的 `write_progress_state()`，只原子更新 `data/state.json` 主檔，保留既有 inline 紀錄及本輪尚未合併的 checkpoint 差量，不重寫全部 `checked_reports` 歷史分片。來源尚未建立分片時仍保留主檔完整資料。這項最佳化只適用於進度寫入；正式 checkpoint 批次與收尾仍走完整 `write_state()`，先把差量合併至分片，再清理主檔中已安全落地的 inline 紀錄。
 
 近期掃描負責最近 24 小時完整重查。`skipped_no_clear` 與 `deferred_incomplete_export` 會在重試窗內被視為未完成，重新進入深層檢查，避免剛上傳但尚未匯出通關 fight 的 report 被舊快取永久擋住。
 

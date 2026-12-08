@@ -95,7 +95,7 @@ npm run python -- scripts/fetch_fflogs.py
 
 | 指令 | 外部存取 | 寫入 | 用途 |
 | --- | --- | --- | --- |
-| `npm run read:fflogs-refresh-queue` | Google Sheets | CI 環境輸出 | 讀取 queued／pending／retry report code，合併到本輪 `FFLOGS_RETRY_REPORT_CODES`。 |
+| `npm run read:fflogs-refresh-queue` | Google Sheets | CI 環境輸出 | 讀取 queued／pending／retry 申請，依動作分為 `FFLOGS_VISIBILITY_REVIEW_REPORT_CODES` 公開狀態重查與 `FFLOGS_RETRY_REPORT_CODES` 完整重抓。 |
 | `npm run complete:fflogs-refresh-queue` | Google Sheets | 外部 | 依來源分片、公開／hidden 索引與 state checkpoint 回寫終止狀態。 |
 | `npm run test:fflogs-refresh-queue` | 否 | 無 | 測試佇列解析、狀態判定與欄位校正。 |
 | `npm run test:report-status` | 否 | 無 | 模擬 FAQ 查詢與送單，測試慢回應、取消、錯誤分類、有限重試及新舊排程提示。 |
@@ -122,7 +122,7 @@ Users repo 正式同步沒有獨立 npm script，由 workflow 直接執行 `node
 
 | 指令 | 範圍 |
 | --- | --- |
-| `npm run test:fetch-fflogs` | FFLogs 批次解析、Healing／坦補支援統計與支援回補。 |
+| `npm run test:fetch-fflogs` | FFLogs 批次解析、公開狀態優先巡檢與時間預算、Healing／坦補支援統計與支援回補。 |
 | `npm run test:compact-state` | state 壓縮與 blob 大小保護。 |
 | `npm run test:state-store` | Python checked-report 分片讀寫。 |
 | `npm run test:gcd-coverage` | 本地 GCD 回補、缺漏 report 狀態與 xivanalysis 診斷流程。 |

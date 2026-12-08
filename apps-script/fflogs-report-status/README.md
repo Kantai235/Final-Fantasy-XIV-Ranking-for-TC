@@ -158,13 +158,24 @@ VITE_FFLOGS_REPORT_STATUS_WEB_APP_URL=https://script.google.com/macros/s/你的�
 
 ## Workflow 讀取待收錄名單
 
-GitHub Actions 使用 `scripts/read_fflogs_refresh_queue.mjs` 透過 Google Sheets API 讀取 `pending` 工作表，將符合條件的 report code 寫入 `FFLOGS_RETRY_REPORT_CODES`。workflow 收尾時會掃描公開／hidden 狀態索引、排行榜 `source_reports`、公開 report 分片、fight 完整性結果與 state checkpoint：已公開收錄會標記為 `done`；`review_existing_visibility` 只有在 hidden delta 索引確實命中時才標記為 `hidden`；report 雖已抓取但所有 fight 都被目前完整性規則隱藏時標記為 `review_required_data_integrity`；已確認沒有支援副本通關會標記為 `not_eligible_no_clear`；未發現繁中服玩家會標記為 `not_eligible_no_traditional_chinese_players`。後兩者只有在 checkpoint 的處理時間不早於本次送單時間時才會結束申請，避免執行中的 workflow 用舊結論提前關閉剛重新送出的排查；資料管線既有的近期 no-clear 重試規則不受影響。需要設定：
+GitHub Actions 使用 `scripts/read_fflogs_refresh_queue.mjs` 讀取 `pending` 工作表的 `queued`／`pending`／`retry` 列，依 `requested_action` 分成兩條路徑：
+
+- `review_existing_visibility` 寫入 `FFLOGS_VISIBILITY_REVIEW_REPORT_CODES`，由 Python 在一般掃描前做輕量可見度查詢，再執行例行巡檢；不再混入完整重抓名單。
+- `queue_missing`、`retry_existing` 與人工額外指定的代碼寫入 `FFLOGS_RETRY_REPORT_CODES`，維持完整重抓 report。兩類的聯集去重後共用名額，預設 50；同代碼同時有兩種明確要求時，保留兩種動作但只占一份名額。
+
+指定的可見度重查成功後，Python 會在 `data/state.json.report_visibility_checks[code]` 保存 `status=public|hidden`、`checked_at` 毫秒時間與 `checked_at_iso`，時間採該次查詢開始時刻。只有 Public 且可讀才算 `public`；Private、Unlisted、明確不存在、無權限或封存不可存取才算 `hidden`。暫時性、未知可見度及其他未知錯誤不更新成功時間。Public 查詢不自動清除既有隱藏；若公開索引仍未命中，申請維持待處理並交由站務確認。Apps Script 查詢結果與 Sheet 參數本身不能直接隱藏網站資料。
+
+workflow 重建索引後再結案。`review_existing_visibility` 必須同時具備本次送單後的成功結果及相符索引：`hidden` 加 hidden 索引才標為 `hidden`；`public` 加純公開索引才標為 `done`。只命中舊公開索引、來源分片或 no-clear／無繁中服玩家 checkpoint 時，這類申請維持待處理。`retry_existing` 則需要新的 `saved` checkpoint，才能依公開來源標為 `done`，或因歷史完整性判定標為 `review_required_data_integrity`。`queue_missing` 保留由公開索引、`source_reports` 與公開 report 分片確認收錄的既有語意。
+
+未命中公開或完整性來源的一般新收錄／完整重抓，若有本次送單後的無通關或無繁中服玩家 checkpoint，仍可標為 `not_eligible_no_clear` 或 `not_eligible_no_traditional_chinese_players`。`retry_existing` 已有來源卻沒有新 `saved` 時維持待處理，避免先掃到的其他副本用新 no-clear 提前結案。送單時間優先使用 `updated_at_iso`，缺值才退回 `submitted_at_iso`；公開狀態重查與完整重抓缺少可解析時間時不結案。在 workflow 執行途中再次送單，必須等到更晚的新處理結果，不能用較早完成的成功紀錄或舊索引提前關閉。資料管線的近期 no-clear 重試規則不受影響。
+
+`npm run test:fflogs-refresh-queue` 以純測試資料驗證名單分類、共用上限、送單後查詢證據與結案結果，不讀寫正式 Sheet。需要設定：
 
 - Repository Variable `FFLOGS_REFRESH_QUEUE_SPREADSHEET_ID`
 - Repository Variable `FFLOGS_REFRESH_QUEUE_SHEET_NAME`，預設 `pending`
-- Repository Variable `FFLOGS_REFRESH_QUEUE_MAX_CODES`，預設 `50`
+- Repository Variable `FFLOGS_REFRESH_QUEUE_MAX_CODES`，預設 `50`，為兩類代碼聯集去重後的共同上限
 - Repository Variable `FFLOGS_REFRESH_QUEUE_COMPLETE_MAX_ROWS`，預設 `500`
-- Repository Variable `FFLOGS_REFRESH_QUEUE_COMPLETE_INCLUDE_HIDDEN`，預設 `false`
+- Repository Variable `FFLOGS_REFRESH_QUEUE_COMPLETE_INCLUDE_HIDDEN`，預設 `false`；不影響公開狀態重查必須核對純公開索引的條件
 - Repository Secret `GOOGLE_SHEETS_SERVICE_ACCOUNT_JSON`，或 `GOOGLE_SHEETS_CLIENT_EMAIL` + `GOOGLE_SHEETS_PRIVATE_KEY`
 
 Service account 必須被分享為該 Google Sheet 的編輯者，因為 workflow 需要回寫已收錄或不符合收錄條件的終止狀態。前端不會接觸 service account 或 Sheet API 憑證。

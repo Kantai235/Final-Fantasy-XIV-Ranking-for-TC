@@ -1,4 +1,6 @@
 import { appendFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   parseServiceAccountJson,
   readEnv,
@@ -20,15 +22,11 @@ function splitReportCodes(value) {
     .filter((code) => REPORT_CODE_PATTERN.test(code));
 }
 
-function uniqueReportCodes(codes) {
-  return Array.from(new Set(codes));
-}
-
 function normalizeHeader(value) {
   return String(value || "").trim().toLowerCase();
 }
 
-function rowsToObjects(values) {
+export function rowsToObjects(values) {
   if (!Array.isArray(values) || values.length < 2) {
     return [];
   }
@@ -45,20 +43,37 @@ function rowsToObjects(values) {
   });
 }
 
-function selectQueuedReportCodes(rows, maxCodes) {
-  const selected = [];
+export function selectQueuedReportRequests(rows, maxCodes = DEFAULT_MAX_CODES, extraCodes = []) {
+  const limit = Math.max(1, Number.parseInt(String(maxCodes), 10) || DEFAULT_MAX_CODES);
+  const selected = new Map();
+  function addRequest(value, visibilityReview) {
+    const reportCode = String(value || "").trim().replace(/^a:/i, "");
+    if (!REPORT_CODE_PATTERN.test(reportCode) || (!selected.has(reportCode) && selected.size >= limit)) {
+      return;
+    }
+    const request = selected.get(reportCode) || { retry: false, visibilityReview: false };
+    request[visibilityReview ? "visibilityReview" : "retry"] = true;
+    selected.set(reportCode, request);
+  }
+
+  // 人工指定代碼維持完整重抓的優先序。兩種動作共用去重後的代碼額度，避免同一份
+  // report 的重複申請吃掉整輪名額；若同時明確要求完整重抓與可見度確認，兩者都保留。
+  for (const reportCode of extraCodes) {
+    addRequest(reportCode, false);
+  }
   for (const row of rows) {
     const status = normalizeHeader(row.status || "queued");
-    const reportCode = String(row.report_code || "").trim().replace(/^a:/i, "");
-    if (!QUEUED_STATUSES.has(status) || !REPORT_CODE_PATTERN.test(reportCode)) {
+    if (!QUEUED_STATUSES.has(status)) {
       continue;
     }
-    selected.push(reportCode);
-    if (selected.length >= maxCodes) {
-      break;
-    }
+    const action = normalizeHeader(row.requested_action || row.request_type);
+    addRequest(row.report_code, action === "review_existing_visibility");
   }
-  return uniqueReportCodes(selected);
+  return {
+    codes: Array.from(selected.keys()),
+    retryReportCodes: Array.from(selected).filter(([, request]) => request.retry).map(([code]) => code),
+    visibilityReviewReportCodes: Array.from(selected).filter(([, request]) => request.visibilityReview).map(([code]) => code),
+  };
 }
 
 function writeGithubValue(filePath, name, value) {
@@ -68,7 +83,7 @@ function writeGithubValue(filePath, name, value) {
   appendFileSync(filePath, `${name}=${value}\n`, "utf8");
 }
 
-function writeStepSummary({ codes, rowsRead, spreadsheetId, sheetName, skippedReason }) {
+function writeStepSummary({ codes, retryReportCodes, visibilityReviewReportCodes, rowsRead, spreadsheetId, sheetName, skippedReason }) {
   const summaryPath = process.env.GITHUB_STEP_SUMMARY;
   if (!summaryPath) {
     return;
@@ -81,7 +96,9 @@ function writeStepSummary({ codes, rowsRead, spreadsheetId, sheetName, skippedRe
       ? `- 狀態：${skippedReason}`
       : `- 來源：Google Sheet \`${spreadsheetId}\` / \`${sheetName}\``,
     `- 讀取列數：${rowsRead}`,
-    `- 本輪送入 retry_report_codes：${codes.length}`,
+    `- 本輪唯一 report code：${codes.length}`,
+    `- 本輪完整重抓：${retryReportCodes.length}`,
+    `- 本輪優先公開狀態重查：${visibilityReviewReportCodes.length}`,
   ];
   if (codes.length > 0) {
     lines.push(`- Report codes：${codes.slice(0, 20).join(", ")}${codes.length > 20 ? " ..." : ""}`);
@@ -98,7 +115,7 @@ async function main() {
   const serviceAccount = parseServiceAccountJson();
 
   let rowsRead = 0;
-  let queuedCodes = [];
+  let queuedRows = [];
   let skippedReason = "";
 
   if (!spreadsheetId) {
@@ -110,23 +127,30 @@ async function main() {
     const values = await readSheetValues({ spreadsheetId, sheetName, columns, accessToken });
     const rows = rowsToObjects(values);
     rowsRead = rows.length;
-    queuedCodes = selectQueuedReportCodes(rows, maxCodes);
+    queuedRows = rows;
   }
 
-  const codes = uniqueReportCodes([...extraCodes, ...queuedCodes]).slice(0, maxCodes);
+  const requests = selectQueuedReportRequests(queuedRows, maxCodes, extraCodes);
+  const { codes, retryReportCodes, visibilityReviewReportCodes } = requests;
   const joinedCodes = codes.join(",");
-  writeGithubValue(process.env.GITHUB_ENV, "FFLOGS_RETRY_REPORT_CODES", joinedCodes);
+  writeGithubValue(process.env.GITHUB_ENV, "FFLOGS_RETRY_REPORT_CODES", retryReportCodes.join(","));
+  writeGithubValue(process.env.GITHUB_ENV, "FFLOGS_VISIBILITY_REVIEW_REPORT_CODES", visibilityReviewReportCodes.join(","));
   writeGithubValue(process.env.GITHUB_OUTPUT, "report_codes", joinedCodes);
   writeGithubValue(process.env.GITHUB_OUTPUT, "report_count", String(codes.length));
-  writeStepSummary({ codes, rowsRead, spreadsheetId, sheetName, skippedReason });
+  writeGithubValue(process.env.GITHUB_OUTPUT, "retry_report_codes", retryReportCodes.join(","));
+  writeGithubValue(process.env.GITHUB_OUTPUT, "visibility_review_report_codes", visibilityReviewReportCodes.join(","));
+  writeStepSummary({ ...requests, rowsRead, spreadsheetId, sheetName, skippedReason });
 
   if (skippedReason) {
     console.log(skippedReason);
   }
   console.log(`本輪 FFLogs 待收錄 report code：${codes.length > 0 ? joinedCodes : "無"}`);
+  console.log(`完整重抓 ${retryReportCodes.length} 份；優先確認公開狀態 ${visibilityReviewReportCodes.length} 份。`);
 }
 
-main().catch((error) => {
-  console.error(error instanceof Error ? error.message : error);
-  process.exitCode = 1;
-});
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch((error) => {
+    console.error(error instanceof Error ? error.message : error);
+    process.exitCode = 1;
+  });
+}

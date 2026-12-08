@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import fetch_fflogs as fflogs
 
@@ -561,6 +561,111 @@ class FetchFFLogsBatchTest(unittest.TestCase):
 
             fflogs.檢查執行時間預算("測試短等待", 額外需要秒數=39)
 
+    def test_http_request_does_not_start_when_runtime_budget_is_exhausted(self) -> None:
+        session = Mock(spec=["post"])
+        速率限制器 = Mock(spec=["等待可送出"])
+        with (
+            patch.object(fflogs, "最大執行秒數", 100),
+            patch.object(fflogs, "執行收尾保留秒數", 30),
+            patch.object(fflogs, "執行開始時間", 50.0),
+            patch.object(fflogs.time, "monotonic", return_value=121.0),
+        ):
+            with self.assertRaises(fflogs.FFLogs時間預算耗盡):
+                fflogs.post_並重試(session, "https://example.invalid/api", 速率限制器=速率限制器)
+
+        速率限制器.等待可送出.assert_not_called()
+        session.post.assert_not_called()
+
+    def test_http_request_rechecks_budget_after_waiting_for_rate_limiter(self) -> None:
+        session = Mock(spec=["post"])
+        速率限制器 = Mock(spec=["等待可送出"])
+        時鐘 = [80.0]
+
+        def 模擬限流等待() -> None:
+            # 進入限流器時尚有預算，但等待結束後已侵入收尾時間，不能再發出請求。
+            時鐘[0] = 121.0
+
+        速率限制器.等待可送出.side_effect = 模擬限流等待
+        with (
+            patch.object(fflogs, "最大執行秒數", 100),
+            patch.object(fflogs, "執行收尾保留秒數", 30),
+            patch.object(fflogs, "執行開始時間", 50.0),
+            patch.object(fflogs.time, "monotonic", side_effect=lambda: 時鐘[0]),
+        ):
+            with self.assertRaises(fflogs.FFLogs時間預算耗盡):
+                fflogs.post_並重試(session, "https://example.invalid/api", 速率限制器=速率限制器)
+
+        速率限制器.等待可送出.assert_called_once_with()
+        session.post.assert_not_called()
+
+    def test_shallow_window_budget_stop_preserves_only_completed_window_cache(self) -> None:
+        副本設定 = {"key": "unreal_seiryu", "zone_id": 64}
+        起始時間 = 1000
+        第一窗終點 = 起始時間 + 60 * 60 * 1000 - 1
+        目標終點 = 起始時間 + 2 * 60 * 60 * 1000
+        第一窗報告 = {"code": "first-window-report", "startTime": 起始時間 + 100}
+        時鐘 = [80.0]
+        進度紀錄: list[dict[str, Any]] = []
+
+        def 第一窗查詢(*args: Any) -> list[dict[str, Any]]:
+            時鐘[0] = 121.0
+            return [第一窗報告]
+
+        with tempfile.TemporaryDirectory() as directory:
+            with (
+                patch.object(fflogs, "最大執行秒數", 100),
+                patch.object(fflogs, "執行收尾保留秒數", 30),
+                patch.object(fflogs, "執行開始時間", 50.0),
+                patch.object(fflogs.time, "monotonic", side_effect=lambda: 時鐘[0]),
+                patch.object(fflogs, "淺層掃描快取已啟用", True),
+                patch.object(fflogs, "淺層掃描快取目錄", Path(directory)),
+                patch.object(fflogs, "擷取可容納區間報告", side_effect=第一窗查詢) as 查詢,
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                with self.assertRaises(fflogs.FFLogs時間預算耗盡):
+                    fflogs.擷取最新報告(
+                        None, None, 副本設定, 起始時間, 目標終點, 進度紀錄.append, 掃描區間小時=1,
+                    )
+                快取路徑, 快取完成至, 快取報告 = fflogs.讀取淺層掃描快取(副本設定, 起始時間, 1)
+
+            查詢.assert_called_once_with(None, None, 副本設定, 起始時間, 第一窗終點)
+            self.assertIsNotNone(快取路徑)
+            self.assertTrue(快取路徑.is_file())
+            self.assertEqual(快取完成至, 第一窗終點)
+            self.assertEqual(快取報告, [第一窗報告])
+            self.assertEqual(len(list(Path(directory).glob("*.json"))), 1)
+
+        self.assertEqual(len(進度紀錄), 2)
+        self.assertEqual(進度紀錄[0]["current_window_start_at"], 起始時間)
+        self.assertEqual(進度紀錄[0]["current_window_end_at"], 第一窗終點)
+        self.assertEqual(進度紀錄[1]["last_completed_window_end_at"], 第一窗終點)
+        self.assertEqual(進度紀錄[1]["shallow_reports_found_so_far"], 1)
+
+    def test_shallow_pagination_does_not_query_second_page_after_budget_exhaustion(self) -> None:
+        時鐘 = [80.0]
+
+        def 第一頁查詢(*args: Any) -> dict[str, Any]:
+            時鐘[0] = 121.0
+            return {"reportData": {"reports": {
+                "data": [{"code": "first-page-report"}],
+                "has_more_pages": True,
+            }}}
+
+        with (
+            patch.object(fflogs, "最大執行秒數", 100),
+            patch.object(fflogs, "執行收尾保留秒數", 30),
+            patch.object(fflogs, "執行開始時間", 50.0),
+            patch.object(fflogs.time, "monotonic", side_effect=lambda: 時鐘[0]),
+            patch.object(fflogs, "掃描全部地區報告", True),
+            patch.object(fflogs, "報告查詢最大頁數", 3),
+            patch.object(fflogs, "執行_graphql", side_effect=第一頁查詢) as 查詢,
+        ):
+            with self.assertRaises(fflogs.FFLogs時間預算耗盡):
+                fflogs.擷取時間區間報告(None, None, {"zone_id": 64}, 1000, 2000)
+
+        查詢.assert_called_once()
+        self.assertEqual(查詢.call_args.args[3]["page"], 1)
+
     def test_report_fight_list_query_does_not_request_ranked_character_claimed(self) -> None:
         # claimed 是 FFLogs 帳號認領狀態，部分 report 會因這個欄位回傳權限錯誤；
         # 目前資料管線不使用它，避免查詢非必要欄位造成整份 report 整理失敗。
@@ -1011,6 +1116,24 @@ class FetchFFLogsBatchTest(unittest.TestCase):
         with patch.object(fflogs, "執行_graphql", 假_graphql):
             with self.assertRaisesRegex(fflogs.FFLogs報告狀態不可存取錯誤, "visibility=Private"):
                 fflogs.查詢報告目前狀態(None, None, "private-code")
+
+    def test_report_status_query_treats_explicit_null_as_inaccessible(self) -> None:
+        with patch.object(fflogs, "執行_graphql", return_value={"reportData": {"report": None}}):
+            with self.assertRaises(fflogs.FFLogs報告狀態不可存取錯誤):
+                fflogs.查詢報告目前狀態(None, None, "deleted-code")
+
+    def test_report_status_query_treats_incomplete_payload_as_transient(self) -> None:
+        # FFLogs 暫時缺少資料時必須保留重試資格，不能把 payload 缺欄位當成報告下架。
+        for 回應 in (
+            {},
+            {"reportData": None},
+            {"reportData": {}},
+            {"reportData": {"report": []}},
+            {"reportData": {"report": "invalid"}},
+        ):
+            with self.subTest(回應=回應), patch.object(fflogs, "執行_graphql", return_value=回應):
+                with self.assertRaises(fflogs.FFLogs暫時性API錯誤):
+                    fflogs.查詢報告目前狀態(None, None, "temporary-code")
 
     def test_shallow_report_scan_filters_to_china_scope_when_configured(self) -> None:
         def 假_graphql(

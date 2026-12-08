@@ -24,6 +24,7 @@ const DEFAULT_STATE_PATH = path.join(rootDir, "data", "state.json");
 const DEFAULT_MAX_ROWS = 500;
 const REPORT_CODE_PATTERN = /^[A-Za-z0-9]{8,32}$/;
 const QUEUED_STATUSES = new Set(["queued", "pending", "retry"]);
+const STATE_STATUS_SAVED = "saved";
 const STATE_STATUS_NO_CLEAR = "skipped_no_clear";
 const STATE_STATUS_NO_TRADITIONAL_CHINESE_PLAYERS = "skipped_no_traditional_chinese_players";
 // Apps Script 與 workflow 都以這組欄位順序存取同一份 Sheet。工作表可能曾被
@@ -280,9 +281,8 @@ export async function buildIndexedReportSet({
 
 export async function buildHiddenReportSet({ hiddenStatusIndexPath }) {
   // 公開狀態重新排查只會由「本站已收錄」的 report 發起。workflow 已在本步驟前
-  // 重建 hidden delta 索引，因此只需讀取它就能確認這次重查是否真的把 report
-  // 從一般公開資料移除；不能用 FFLogs 即時查詢結果直接結束 queue，以免暫時性
-  // 錯誤或前端偽造參數就被當成隱藏成功。
+  // 重建 hidden delta 索引；結案時還必須搭配本次送單後的成功巡檢結果，不能只因
+  // 舊 hidden 索引已存在就判定重查完成，也不能只信任前端送來的可見度參數。
   const hiddenReportCodes = new Set();
   addReportStatusIndex(await readJsonIfExists(hiddenStatusIndexPath), hiddenReportCodes);
   return hiddenReportCodes;
@@ -358,22 +358,40 @@ export function buildReportStatusesByCode(state, reportCodes) {
   return statusesByCode;
 }
 
-function hasFreshReportStatus(row, statuses, status) {
-  if (!statuses.has(status)) {
-    return false;
+export function buildReportVisibilityChecksByCode(state) {
+  const checks = new Map();
+  for (const [value, check] of Object.entries(state?.report_visibility_checks || {})) {
+    const reportCode = normalizeReportCode(value);
+    const status = normalizeHeader(check?.status);
+    const checkedAtMs = timestampMs(check?.checked_at) ?? timestampMs(check?.checked_at_iso);
+    if (REPORT_CODE_PATTERN.test(reportCode)
+      && ["public", "hidden"].includes(status)
+      && Number.isFinite(checkedAtMs)) {
+      checks.set(reportCode, { status, checkedAtMs });
+    }
   }
+  return checks;
+}
 
+function isFreshResult(row, processedAtMs, { requireRequestTime = false } = {}) {
   const requestedAtMs = timestampMs(row?.updated_at_iso) ?? timestampMs(row?.submitted_at_iso);
   if (!Number.isFinite(requestedAtMs)) {
-    // 舊版或人工匯入列可能沒有可解析的送出時間；維持既有終止行為，避免這些列
-    // 永遠卡在 queue。現行 Apps Script 一定會寫入 updated_at_iso。
-    return true;
+    // 只有既有新收錄／不符收錄條件流程維持人工匯入列的相容行為；重新確認公開狀態
+    // 與完整重抓都需要可比對的送單時間，不能把年代不明的成功結果當成本次完成。
+    return !requireRequestTime;
+  }
+  return Number.isFinite(processedAtMs) && processedAtMs >= requestedAtMs;
+}
+
+function hasFreshReportStatus(row, statuses, status, options) {
+  if (!statuses.has(status)) {
+    return false;
   }
 
   const processedAtMs = statuses.get(status);
   // 使用者可能在一輪長時間 workflow 執行途中重新送單。只有本次送單後產生的
   // checkpoint 才能結束申請，否則舊的 no-clear 結論會在下一輪真正重掃前誤關新申請。
-  return Number.isFinite(processedAtMs) && processedAtMs >= requestedAtMs;
+  return isFreshResult(row, processedAtMs, options);
 }
 
 function isVisibilityReviewRequest(row) {
@@ -386,26 +404,52 @@ export function resolveQueueOutcome(
   statusesByCode,
   hiddenReportCodes = new Set(),
   integrityBlockedReportCodes = new Set(),
+  { visibilityChecksByCode = new Map(), publicReportCodes = new Set() } = {},
 ) {
-  if (isVisibilityReviewRequest(row) && isRowIndexed(row, hiddenReportCodes)) {
-    return QUEUE_OUTCOME.HIDDEN;
+  const reportCode = normalizeReportCode(row.report_code);
+  if (isVisibilityReviewRequest(row)) {
+    const check = visibilityChecksByCode.get(reportCode);
+    if (!check || !isFreshResult(row, check.checkedAtMs, { requireRequestTime: true })) {
+      return null;
+    }
+    // 可見度重查只確認報告能否公開。成功的伺服器查詢與重建後索引必須一致：
+    // 暫時性失敗、舊公開底稿、完整性隱藏及別的副本 no-clear 都不能替這類申請結案。
+    if (check.status === "hidden" && isRowIndexed(row, hiddenReportCodes)) {
+      return QUEUE_OUTCOME.HIDDEN;
+    }
+    if (check.status === "public" && isRowIndexed(row, publicReportCodes)) {
+      return QUEUE_OUTCOME.COLLECTED;
+    }
+    return null;
   }
 
-  if (isRowIndexed(row, indexedReportCodes)) {
+  const statuses = statusesByCode.get(reportCode) || new Map();
+  const isExistingRetry = normalizeHeader(row.requested_action || row.request_type) === "retry_existing";
+  const freshnessOptions = { requireRequestTime: isExistingRetry };
+  const hasFreshSaved = hasFreshReportStatus(row, statuses, STATE_STATUS_SAVED, freshnessOptions);
+  const isCollected = isRowIndexed(row, indexedReportCodes);
+  const needsIntegrityReview = isRowIndexed(row, integrityBlockedReportCodes);
+  // 已收錄 report 本來就會在索引與來源分片中；只有送單後真正重抓並保存的 checkpoint
+  // 能證明 retry_existing 已執行。queue_missing 仍可在既有來源確認收錄後正常結案。
+  // 一般掃描會逐組副本處理指定 report；例如巴哈 report 在前面的 M1S 組可先留下
+  // fresh no-clear，卻還沒輪到真正有通關的巴哈。因此已有來源但尚未重新 saved 時，
+  // 不能讓其他副本的否定 checkpoint 結束這次重查，也不能用舊 saved 當作新成功。
+  if (isExistingRetry && !hasFreshSaved && (isCollected || needsIntegrityReview)) {
+    return null;
+  }
+  if (isCollected) {
     return QUEUE_OUTCOME.COLLECTED;
   }
 
-  if (isRowIndexed(row, integrityBlockedReportCodes)) {
+  if (needsIntegrityReview) {
     return QUEUE_OUTCOME.INTEGRITY_REVIEW;
   }
 
-  const reportCode = normalizeReportCode(row.report_code);
-  const statuses = statusesByCode.get(reportCode) || new Map();
   // 是否含有繁中服玩家是整份 report 層級的結論，優先於各 encounter 的 no-clear checkpoint。
-  if (hasFreshReportStatus(row, statuses, STATE_STATUS_NO_TRADITIONAL_CHINESE_PLAYERS)) {
+  if (hasFreshReportStatus(row, statuses, STATE_STATUS_NO_TRADITIONAL_CHINESE_PLAYERS, freshnessOptions)) {
     return QUEUE_OUTCOME.NO_TRADITIONAL_CHINESE_PLAYERS;
   }
-  if (hasFreshReportStatus(row, statuses, STATE_STATUS_NO_CLEAR)) {
+  if (hasFreshReportStatus(row, statuses, STATE_STATUS_NO_CLEAR, freshnessOptions)) {
     return QUEUE_OUTCOME.NO_CLEAR;
   }
   return null;
@@ -436,6 +480,9 @@ function queueOutcomeMessage(row, outcome) {
     // 現行 Apps Script 欄位是 requested_action；保留 request_type fallback，讓舊的
     // 手動匯入列仍可呈現正確的重掃結果，而不是一律退回首次收錄訊息。
     const requestedAction = normalizeHeader(row.requested_action || row.request_type);
+    if (requestedAction === VISIBILITY_REVIEW_ACTION) {
+      return "workflow 已重新確認 FFLogs 目前公開可讀，公開資料仍收錄此 report。";
+    }
     return requestedAction === "retry_existing"
       ? "workflow 已送出整份 report 重掃，公開資料已收錄此 report。"
       : "workflow 已確認公開資料收錄 report。";
@@ -485,6 +532,8 @@ export function buildUpdateRanges({
   statusesByCode,
   hiddenReportCodes,
   integrityBlockedReportCodes,
+  visibilityChecksByCode,
+  publicReportCodes,
 }) {
   if (!Array.isArray(rows) || rows.length === 0) {
     return [];
@@ -508,6 +557,7 @@ export function buildUpdateRanges({
       statusesByCode,
       hiddenReportCodes,
       integrityBlockedReportCodes,
+      { visibilityChecksByCode, publicReportCodes },
     );
     if (!outcome) {
       return [];
@@ -538,6 +588,8 @@ export function buildMalformedMessageRepairRanges({
   statusesByCode,
   hiddenReportCodes,
   integrityBlockedReportCodes,
+  visibilityChecksByCode,
+  publicReportCodes,
   updatedRowNumbers = new Set(),
 }) {
   const lastMessageIndex = headers.indexOf("last_message");
@@ -556,6 +608,7 @@ export function buildMalformedMessageRepairRanges({
         statusesByCode,
         hiddenReportCodes,
         integrityBlockedReportCodes,
+        { visibilityChecksByCode, publicReportCodes },
       );
     if (!outcome) {
       return [];
@@ -636,14 +689,17 @@ async function main() {
     integrityBlockedReportCodes,
   });
   const hiddenReportCodes = await buildHiddenReportSet({ hiddenStatusIndexPath });
+  // indexedReports 為了首次收錄相容性也納入來源分片，並可能含人工啟用的 hidden
+  // delta；公開狀態重查結案必須另外使用純公開索引，避免隱藏來源被誤認為重新公開。
+  const publicReportCodes = new Set();
+  addReportStatusIndex(await readJsonIfExists(statusIndexPath), publicReportCodes);
   const queuedRows = rows.filter((row) => {
     const status = normalizeHeader(row.status || "queued");
     return QUEUED_STATUSES.has(status);
   });
-  const statusesByCode = buildReportStatusesByCode(
-    readStateWithCheckedReportShards(statePath, {}),
-    queuedRows.map((row) => row.report_code),
-  );
+  const state = readStateWithCheckedReportShards(statePath, {});
+  const statusesByCode = buildReportStatusesByCode(state, queuedRows.map((row) => row.report_code));
+  const visibilityChecksByCode = buildReportVisibilityChecksByCode(state);
   const rowsToUpdate = queuedRows
     .filter((row) => resolveQueueOutcome(
       row,
@@ -651,6 +707,7 @@ async function main() {
       statusesByCode,
       hiddenReportCodes,
       integrityBlockedReportCodes,
+      { visibilityChecksByCode, publicReportCodes },
     ))
     .slice(0, maxRows);
   const outcomeUpdates = buildUpdateRanges({
@@ -663,6 +720,8 @@ async function main() {
     statusesByCode,
     hiddenReportCodes,
     integrityBlockedReportCodes,
+    visibilityChecksByCode,
+    publicReportCodes,
   });
   const updatedRowNumbers = new Set(rowsToUpdate.map((row) => row._row_number));
   const headerUpdates = buildHeaderRepairRanges({ headers: rawHeaders, sheetName });
@@ -674,6 +733,8 @@ async function main() {
     statusesByCode,
     hiddenReportCodes,
     integrityBlockedReportCodes,
+    visibilityChecksByCode,
+    publicReportCodes,
     updatedRowNumbers,
   });
   const updates = [...headerUpdates, ...outcomeUpdates, ...malformedMessageUpdates];
@@ -689,6 +750,7 @@ async function main() {
       statusesByCode,
       hiddenReportCodes,
       integrityBlockedReportCodes,
+      { visibilityChecksByCode, publicReportCodes },
     );
     outcomeCounts[outcome] = (outcomeCounts[outcome] || 0) + 1;
   }

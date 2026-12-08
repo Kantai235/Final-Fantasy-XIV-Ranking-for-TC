@@ -222,3 +222,11 @@
 3. 正式更新及緊急部署的 job 只允許 `main`，共用 `rankings-production` concurrency group 且 `cancel-in-progress=false`。新版正式 workflow 移除原生 `schedule`，保留 push 與 dispatch；Cloudflare 以 `scheduler_source`／`scheduler_tick` 及 run-name 追溯送出結果。切換群組前須讓舊版任務完成，部署順序見 `docs/cloudflare-rankings-scheduler.md`。
 4. 公開更新狀態維持 schema v1，新增選填來源、檢查 cron、檢查間隔及忙碌略過欄位；新模式不預告下一次實際啟動時間，舊 cron 快照仍相容。這些狀態是靜態摘要，不得作為即時鎖或成功發布的唯一證據。
 5. Worker 預設停用、沒有公開 HTTP 入口，專用 `GITHUB_ACTIONS_TOKEN` 只存在 Cloudflare secret。免費方案沿用原生 CPU 上限，不宣告付費專用的 `limits.cpu_ms`；單元測試及 dry-run 不代表已部署或已量測實際 CPU。根目錄測試含公開排程相容檢查，Worker 的型別、模擬與打包驗證則在獨立子專案執行。
+
+### O. 2026-12-08 公開狀態重查與掃描進度
+
+1. H.5 所述「公開狀態重查也完整重掃整份 report」由本項更新。`scripts/read_fflogs_refresh_queue.mjs` 依待處理列的 `requested_action` 分流：`review_existing_visibility` 寫入 `FFLOGS_VISIBILITY_REVIEW_REPORT_CODES`，僅查詢 report 可見度與封存存取狀態；`queue_missing`、`retry_existing` 與人工額外指定代碼寫入 `FFLOGS_RETRY_REPORT_CODES`，維持完整重抓。兩類聯集去重後共用名額，預設 50；同代碼同時有兩種明確要求時，兩種動作皆保留但只占一份名額。
+2. `fetch_fflogs.py` 在一般副本掃描前，先執行指定可見度重查，再執行例行既有 report 巡檢，避免前段長掃描讓公開狀態重查一直等不到。指定重查成功時以 `data/state.json.report_visibility_checks[code]` 保存 `status=public|hidden`、毫秒 `checked_at` 與 `checked_at_iso`，時間採該次查詢開始時刻；只有 Public 且可存取才記為 `public`，Private、Unlisted、明確不存在／無權限或封存不可存取才記為 `hidden`。例行巡檢維持 Private、明確不存在／無權限及封存不可存取判定，不額外套用 Unlisted 政策。暫時性、未知可見度與其他未知錯誤不得更新成功時間。Public 重查不自動清除既有隱藏；公開索引仍未命中時保留申請並由站務確認，歷史 report／fight／player 均保留。
+3. `scripts/complete_fflogs_refresh_queue.mjs` 對 `review_existing_visibility` 必須核對本次送單後的成功紀錄及重建索引：`hidden` 加 hidden 索引才結為 `hidden`，`public` 加純公開索引才結為 `done`。舊索引、來源分片、完整性隱藏、no-clear 或無繁中服玩家 checkpoint 均不得單獨結案。`retry_existing` 的收錄／完整性複核結案另需送單後的 `saved` checkpoint；已有公開或完整性來源卻沒有新 `saved` 時維持待處理，不得讓其他副本的新否定 checkpoint 提前結案。`queue_missing` 維持既有來源判定。送單時間優先採 `updated_at_iso`，缺值退回 `submitted_at_iso`；公開狀態重查與完整重抓缺少可解析送單時間時保留待處理，執行途中再次送單必須等待更晚的新結果。
+4. `scripts/fflogs_pipeline/state_store.py` 的 `write_progress_state()` 只供 `active_scan` 等頻繁進度更新，原子寫入主檔並保留既有 inline 紀錄及當輪未合併 checkpoint 差量，不重寫全部歷史 `checked_reports` 分片。舊 inline 資料或尚未建立分片的副本仍保留完整主檔內容；正式 checkpoint、清除 `processed_reports` 與收尾仍使用完整 `write_state()`，先安全合併分片再移除重複 inline 紀錄，不得把此最佳化擴大解讀為停止每輪歷史資料寫入。
+5. 執行時間預算除副本與深層 report 邊界外，也在淺層時間窗、遞迴分割、分頁及每次 HTTP 請求前檢查；不足時保留續跑進度，不推進未完成副本的掃描點。workflow 版控預設仍為 `FFLOGS_MAX_RUNTIME_SECONDS=6000`、`FFLOGS_RUNTIME_GRACE_SECONDS=900`，repository variables 的維運覆寫不能改稱為程式預設。

@@ -250,6 +250,7 @@
 | 檔案 | 保護範圍 |
 | --- | --- |
 | `scripts/test_fetch_fflogs_batch.py` | 正式掃描設定、批次 alias、mixed report、重試、checkpoint 與欄位解析。 |
+| `scripts/test_fetch_fflogs_visibility_review.py` | 暫存來源驗證公開狀態優先巡檢、成功證據、歷史保留與預算中斷續跑。 |
 | `scripts/test_support_metrics.py` | Healing、護盾、減傷封包、Status namespace 與事件聯集。 |
 | `scripts/test_backfill_support_metrics.py` | 支援統計候選、版本與 stateful 游標。 |
 | `scripts/test_gcd_coverage_backfill.py` | GCD 候選、graph／raw 計算、速度與副本／職業例外。 |
