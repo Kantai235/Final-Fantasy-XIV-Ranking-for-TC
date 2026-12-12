@@ -1433,6 +1433,75 @@ class FetchFFLogsBatchTest(unittest.TestCase):
         self.assertEqual(報告列表, 原始內容)
         self.assertCountEqual([id(報告) for 報告 in 結果], [id(報告) for 報告 in 報告列表])
 
+    def test_延遲優先沿用啟用設定及毫秒邊界且保留全部候選(self) -> None:
+        一小時 = 60 * 60 * 1000
+        結束時間 = 100 * 一小時
+        報告列表 = [
+            {"code": "backlog", "startTime": 1},
+            {"code": "outside-delayed", "startTime": 結束時間 - 72 * 一小時 - 1},
+            {"code": "delayed-oldest", "startTime": 結束時間 - 72 * 一小時},
+            # 延遲報告可能已包含在積欠的 recent 查詢內，合併去重後仍應優先。
+            {"code": "delayed-newest", "startTime": 結束時間 - 24 * 一小時 - 1, "_scan_source": "recent"},
+            {"code": "recent-boundary", "startTime": 結束時間 - 24 * 一小時},
+            {"code": "recent-now", "startTime": 結束時間},
+            {"code": "manual", "startTime": 結束時間 - 48 * 一小時},
+            {"code": "missing-time", "_scan_source": "delayed"},
+            {"code": "future", "startTime": 結束時間 + 1},
+        ]
+        原始內容 = copy.deepcopy(報告列表)
+        for 啟用, 預期其餘 in [
+            (False, ["backlog", "outside-delayed", "delayed-oldest", "delayed-newest"]),
+            (True, ["delayed-oldest", "delayed-newest", "backlog", "outside-delayed"]),
+        ]:
+            with (
+                self.subTest(延遲掃描已啟用=啟用),
+                patch.object(fflogs, "增量掃描回溯小時", 24),
+                patch.object(fflogs, "延遲掃描已啟用", 啟用),
+                patch.object(fflogs, "延遲掃描最近避讓小時", 24),
+                patch.object(fflogs, "延遲掃描回溯小時", 72),
+            ):
+                區間, _狀態 = fflogs.建立延遲掃描區間({"key": "ultimate"}, 結束時間)
+                結果 = fflogs.排定深層報告優先序(
+                    報告列表, {"manual"}, 結束時間, 延遲掃描區間=區間,
+                )
+                self.assertEqual([報告["code"] for 報告 in 結果], [
+                    "manual", "recent-boundary", "recent-now", *預期其餘, "missing-time", "future",
+                ])
+                self.assertEqual(報告列表, 原始內容)
+                self.assertCountEqual([id(報告) for 報告 in 結果], [id(報告) for 報告 in 報告列表])
+
+    def test_延遲優先尊重自訂避讓回溯及副本起掃下限(self) -> None:
+        一小時 = 60 * 60 * 1000
+        結束時間 = 100 * 一小時
+        報告列表 = [
+            {"code": "backlog", "startTime": 1},
+            *[{"code": str(小時), "startTime": 結束時間 - 小時 * 一小時}
+              for 小時 in (60, 48, 37, 36, 30, 24, 20, 12)],
+        ]
+        # 用明確期待的候選順序驗證設定效果。重疊區間仍歸近期；區間空白時
+        # 不得自行擴張到預設 72 小時或把避讓範圍中的舊報告升到延遲優先。
+        for 避讓, 回溯, 起掃小時, 預期其餘 in [
+            (36, 48, None, ["48", "37", "backlog", "60", "36", "30"]),
+            (12, 48, None, ["48", "37", "36", "30", "backlog", "60"]),
+            (24, 72, 40, ["37", "36", "30", "backlog", "60", "48"]),
+            (72, 72, None, ["backlog", "60", "48", "37", "36", "30"]),
+            (24, 72, 12, ["backlog", "60", "48", "37", "36", "30"]),
+        ]:
+            with (
+                self.subTest(避讓=避讓, 回溯=回溯, 起掃小時=起掃小時),
+                patch.object(fflogs, "增量掃描回溯小時", 24),
+                patch.object(fflogs, "延遲掃描已啟用", True),
+                patch.object(fflogs, "延遲掃描最近避讓小時", 避讓),
+                patch.object(fflogs, "延遲掃描回溯小時", 回溯),
+            ):
+                副本 = {"key": "ultimate"}
+                if 起掃小時 is not None:
+                    副本["scan_start_date"] = fflogs.毫秒轉_iso(結束時間 - 起掃小時 * 一小時)
+                區間, _狀態 = fflogs.建立延遲掃描區間(副本, 結束時間)
+                結果 = fflogs.排定深層報告優先序(報告列表, set(), 結束時間, 延遲掃描區間=區間)
+                self.assertEqual([報告["code"] for 報告 in 結果], ["24", "20", "12", *預期其餘])
+                self.assertCountEqual([id(報告) for 報告 in 結果], [id(報告) for 報告 in 報告列表])
+
     def test_重排後恢復不得略過新近期報告或已知人工重抓(self) -> None:
         結束時間 = 1_000_000_000
         副本 = {"key": "ultimate_futures_rewritten"}
@@ -1450,14 +1519,27 @@ class FetchFFLogsBatchTest(unittest.TestCase):
             {"code": "old-c", "startTime": 30_000},
             {"code": "recent-known", "startTime": 結束時間 - 1_000},
             {"code": "recent-new", "startTime": 結束時間},
+            {"code": "delayed-known", "startTime": 結束時間 - 48 * 60 * 60 * 1000},
+            {"code": "delayed-new", "startTime": 結束時間 - 25 * 60 * 60 * 1000},
         ]
-        已知 = {副本["key"]: {"old-a", "old-b", "recent-known"}}
-        for 強制代碼, 預期索引, 預期代碼 in [
-            (set(), 1, "recent-new"),
-            ({"old-b"}, 0, "old-b"),
+        for 強制代碼, 近期已完成, 預期索引, 預期代碼 in [
+            (set(), False, 1, "recent-new"),
+            (set(), True, 3, "delayed-new"),
+            ({"old-b"}, True, 0, "old-b"),
+            ({"delayed-known"}, True, 0, "delayed-known"),
         ]:
-            with self.subTest(強制代碼=強制代碼), patch.object(fflogs, "增量掃描回溯小時", 24):
-                報告列表 = fflogs.排定深層報告優先序(原始報告, 強制代碼, 結束時間)
+            已知 = {副本["key"]: {"old-a", "old-b", "recent-known", "delayed-known"}}
+            if 近期已完成:
+                已知[副本["key"]].add("recent-new")
+            with (
+                self.subTest(強制代碼=強制代碼, 近期已完成=近期已完成),
+                patch.object(fflogs, "增量掃描回溯小時", 24),
+                patch.object(fflogs, "延遲掃描已啟用", True),
+                patch.object(fflogs, "延遲掃描最近避讓小時", 24),
+                patch.object(fflogs, "延遲掃描回溯小時", 72),
+            ):
+                區間, _狀態 = fflogs.建立延遲掃描區間(副本, 結束時間)
+                報告列表 = fflogs.排定深層報告優先序(原始報告, 強制代碼, 結束時間, 延遲掃描區間=區間)
                 前綴 = fflogs.取得已處理報告前綴快轉索引(
                     報告列表, [副本], 已知, 強制處理報告代碼=強制代碼,
                 )

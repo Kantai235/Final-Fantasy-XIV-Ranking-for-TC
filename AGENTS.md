@@ -242,3 +242,4 @@
 
 1. 各副本合併候選後，深查採「明確指定報告 → 本輪截止前 incremental_lookback_hours → 其餘原順序」穩定分組，之後才驗證已處理前綴與 active_scan 續跑位置。近期優先範圍不受落後的 last_scanned_at 影響；不得丟棄積欠候選或假設排序完成就能推進掃描點。淺層掃描仍在深查前執行，這項調整不保證人工申請在淺層限流前完成。
 2. skipped_no_clear 以固定 first_no_clear_at 計算自動重試期限，舊 checkpoint 退回 processed_at；再次判定無通關時保留原起點，processed_at 仍記錄最後處理時間。明確重抓穿透快取、report_incomplete 可重試及既有 saved 歷史保護不變。新增欄位只擴充 checkpoint，不更動排行榜、fight 或 player 契約。
+3. 前述優先序再細分為「指定 → 近期 → 已啟用延遲範圍 → 其餘」，避免錄製跨 24 小時或較晚上傳的報告滑出近期窗後又落回數月積欠之後。延遲優先範圍沿用 delayed_scan_enabled、delayed_scan_recent_gap_hours 與 delayed_scan_lookback_hours；停用或空區間不生效，與近期重疊時仍以近期優先。只排序既有候選，不擴大查詢範圍、深查額度或跳過歷史游標。
