@@ -62,6 +62,8 @@ class FetchFFLogsRuntimeTest(unittest.TestCase):
         副本清單 = [建立副本(鍵, 區域) for 鍵, 區域 in (
             ("completed", 901), ("interrupted", 902), ("unstarted", 903),
         )]
+        停用副本 = {**建立副本("disabled", 904), "enabled": False}
+        全部副本 = [*副本清單, 停用副本]
         新報告 = {
             "completed": ["Completed"],
             "interrupted": ["Buffered", "Deferred"],
@@ -99,14 +101,25 @@ class FetchFFLogsRuntimeTest(unittest.TestCase):
             狀態路徑 = 根目錄 / "data" / "state.json"
             設定路徑 = 根目錄 / "config" / "encounters.json"
             設定路徑.parent.mkdir(parents=True)
-            設定路徑.write_text(json.dumps(副本清單, ensure_ascii=False), encoding="utf-8")
+            設定路徑.write_text(json.dumps(全部副本, ensure_ascii=False), encoding="utf-8")
             輸出 = io.StringIO()
             替換.enter_context(contextlib.redirect_stdout(輸出))
             替換.enter_context(contextlib.redirect_stderr(輸出))
+            原始寫入 = fflogs.寫入_json
+
+            def 寫入暫存JSON(路徑: Path, 內容: Any, **選項: Any) -> None:
+                # module 級路徑不一定跟著專案根目錄替換，所有真實寫入都需核對，
+                # 避免新增全域路徑後讓測試意外覆寫工作目錄中的衍生資料。
+                self.assertTrue(Path(路徑).resolve().is_relative_to(根目錄.resolve()), 路徑)
+                原始寫入(路徑, 內容, **選項)
+
+            替換.enter_context(patch.object(fflogs, "寫入_json", side_effect=寫入暫存JSON))
             for 名稱, 值 in {
                 "專案根目錄": 根目錄,
                 "狀態檔案路徑": 狀態路徑,
                 "副本設定檔路徑": 設定路徑,
+                "公開副本清單路徑": 根目錄 / "public/data/encounters.json",
+                "含隱藏公開副本清單路徑": 根目錄 / "public/data/all/encounters.json",
                 "排除報告代碼": set(),
                 "既有報告狀態巡檢已啟用": False,
                 "最大執行秒數": 100,
@@ -122,7 +135,7 @@ class FetchFFLogsRuntimeTest(unittest.TestCase):
                 "讀取認證設定": [],
                 "FFLogs認證池": SimpleNamespace(認證清單=[object()]),
                 "讀取副本設定清單": 副本清單,
-                "讀取全部有效副本設定清單": 副本清單,
+                "讀取全部有效副本設定清單": 全部副本,
                 "讀取指定報告代碼": (set(), set()),
                 "清單設定": [],
                 "即時GCD覆蓋率計算器": SimpleNamespace(啟用=False, 建立統計=lambda: {}),
@@ -140,12 +153,26 @@ class FetchFFLogsRuntimeTest(unittest.TestCase):
             替換.enter_context(patch.object(
                 fflogs.requests.sessions.Session, "request", side_effect=AssertionError("離線測試不得呼叫網路"),
             ))
+            來源讀取 = 替換.enter_context(patch.object(
+                fflogs, "讀取排行榜檔案", wraps=fflogs.讀取排行榜檔案,
+            ))
+            原始重建 = fflogs.重建公開排行榜檔案
+            重建來源讀取: list[list[str]] = []
+
+            def 記錄重建讀取(**選項: Any) -> None:
+                開始次數 = 來源讀取.call_count
+                原始重建(**選項)
+                重建來源讀取.append([
+                    呼叫.args[0]["key"]
+                    for 呼叫 in 來源讀取.call_args_list[開始次數:]
+                ])
+
             重建 = 替換.enter_context(patch.object(
-                fflogs, "重建公開排行榜檔案", wraps=fflogs.重建公開排行榜檔案,
+                fflogs, "重建公開排行榜檔案", side_effect=記錄重建讀取,
             ))
 
             初始狀態: dict[str, Any] = {"last_scanned_at": 原掃描時間, "encounters": {}}
-            for 副本 in 副本清單:
+            for 副本 in 全部副本:
                 鍵 = 副本["key"]
                 舊代碼 = f"Old{鍵}"
                 舊報告[鍵] = 建立報告(舊代碼, 副本)
@@ -158,6 +185,9 @@ class FetchFFLogsRuntimeTest(unittest.TestCase):
             fflogs.寫入狀態檔案(初始狀態)
 
             self.assertEqual(fflogs.main(), 0, 輸出.getvalue())
+            # 啟用副本沿用已載入內容，沒有參與巡檢的停用副本由磁碟補讀一次。
+            # 這項檢查會抓到收尾再次載入整份來源、產生雙份全量物件的回歸。
+            self.assertEqual(重建來源讀取, [["disabled"]])
             狀態 = fflogs.讀取狀態檔案()
             self.assertEqual(已整理, ["Completed", "Buffered"])
             self.assertFalse(狀態["last_run_completed"])
@@ -171,8 +201,15 @@ class FetchFFLogsRuntimeTest(unittest.TestCase):
             self.assertTrue(中斷狀態["active_scan"]["time_budget_exhausted"])
             self.assertEqual(中斷狀態["checked_reports"]["Buffered"]["status"], "saved")
             self.assertNotIn("Deferred", 中斷狀態["checked_reports"])
-            重建.assert_called_once_with()
-            for 副本 in 副本清單:
+            重建.assert_called_once()
+            self.assertEqual(
+                set(重建.call_args.kwargs["既有排行榜索引"]),
+                {副本["key"] for 副本 in 副本清單},
+            )
+            self.assertEqual(狀態["encounters"]["disabled"], 初始狀態["encounters"]["disabled"])
+            self.assertEqual(狀態["last_run_stats"]["completed_encounters"], ["completed"])
+            self.assertEqual(狀態["last_run_stats"]["deferred_encounters"], ["interrupted"])
+            for 副本 in 全部副本:
                 鍵 = 副本["key"]
                 保存來源 = fflogs.讀取排行榜檔案(副本)
                 self.assertEqual(保存來源["reports"][f"Old{鍵}"]["fights"], 舊報告[鍵]["fights"])
@@ -182,6 +219,7 @@ class FetchFFLogsRuntimeTest(unittest.TestCase):
                     "completed": {"Completed"},
                     "interrupted": {"Buffered"},
                     "unstarted": set(),
+                    "disabled": set(),
                 }
                 預期 = {f"Old{鍵}"} | 本輪已落地[鍵]
                 self.assertEqual(公開代碼, 預期)
@@ -190,10 +228,12 @@ class FetchFFLogsRuntimeTest(unittest.TestCase):
             首輪[0] = False
             時鐘[0] = 0.0
             self.assertEqual(fflogs.main(), 0, 輸出.getvalue())
+            self.assertEqual(重建來源讀取, [["disabled"], ["disabled"]])
             self.assertEqual(已整理, ["Completed", "Buffered", "Deferred", "Later"])
             最終狀態 = fflogs.讀取狀態檔案()
             self.assertTrue(最終狀態["last_run_completed"])
             self.assertFalse(最終狀態["last_run_stats"]["time_budget_exhausted"])
+            self.assertEqual(最終狀態["encounters"]["disabled"], 初始狀態["encounters"]["disabled"])
             for 副本 in 副本清單:
                 副本狀態 = 最終狀態["encounters"][副本["key"]]
                 self.assertEqual(副本狀態["last_scanned_at"], 測試時間)
@@ -204,6 +244,10 @@ class FetchFFLogsRuntimeTest(unittest.TestCase):
                     {列["report_code"] for 列 in 公開["ranking_entries"]},
                     {f"Old{副本['key']}", *新報告[副本["key"]]},
                 )
+            停用公開 = json.loads(fflogs.排行榜檔案路徑(停用副本, public=True).read_text(encoding="utf-8"))
+            self.assertEqual({列["report_code"] for 列 in 停用公開["ranking_entries"]}, {"Olddisabled"})
+            公開副本清單 = json.loads((根目錄 / "public/data/encounters.json").read_text(encoding="utf-8"))
+            self.assertEqual({副本["key"] for 副本 in 公開副本清單}, {副本["key"] for 副本 in 全部副本})
 
 
 if __name__ == "__main__":

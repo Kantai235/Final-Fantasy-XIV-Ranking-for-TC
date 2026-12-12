@@ -37,6 +37,8 @@ Worker 預設 `ENABLED=false`，不能只發布移除原生排程的 workflow �
 
 近期失敗 run 的 GitHub annotation 為 runner 失聯，沒有 Python traceback。即時 GCD 計算改為只在單場函式內共用 Casts graph 與原始事件，完成後釋放，避免最多 150 場事件留在整輪記憶體中。同場玩家仍只查詢一次，各場衍生結果、演算法及歷史資料契約不變。抓取步驟每分鐘記錄系統記憶體與最大程序 RSS，正常結束後以 GNU time 將耗時、最高 RSS 與結束碼寫入 Step Summary，供後續追查失聯及資源成長。
 
+第一輪修正驗證 [48907261140](https://github.com/Kantai235/Final-Fantasy-XIV-Ranking-for-TC/actions/runs/48907261140) 已完整成功，從建立到結束為 2 小時 33 分 12 秒，Data／Users 快照、Pages 部署與 CDN 清除均完成。量測另發現抓取收尾的公開排行榜重建會再次載入全量來源，最高 RSS 達 15,671,604 KiB。重建入口因此支援重用同輪已落地的排行榜物件，涵蓋巡檢已載入的停用副本；未提供物件的副本仍從磁碟讀取。獨立 `--rebuild-public` 維持從磁碟讀取，全域歷史隱藏判定仍先收集全部副本再輸出，避免最佳化使隱藏紀錄重新公開。
+
 工作流程摘要：
 
 1. 以 `fetch-depth: 1` 的 partial clone checkout 主 repo 目前程式碼；不下載遷移前的資料歷史。

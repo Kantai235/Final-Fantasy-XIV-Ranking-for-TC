@@ -5474,7 +5474,10 @@ def 寫入排行榜檔案(副本設定: dict[str, Any], 排行榜: dict[str, Any
     )
 
 
-def 重建公開排行榜檔案() -> None:
+def 重建公開排行榜檔案(
+    *,
+    既有排行榜索引: dict[str, dict[str, Any]] | None = None,
+) -> None:
     # rebuild-public 不呼叫 FFLogs API，只把 data/rankings 的既有歷史資料轉成前端可讀的 public/data。
     # 因此這裡不能只看 enabled=true：停掃的副本若仍有歷史排行榜，也必須同步重建公開檔案，
     # 否則 public/data/encounters.json 會列出副本，但前端讀不到對應 data/rankings/{key}.json。
@@ -5494,7 +5497,21 @@ def 重建公開排行榜檔案() -> None:
         if not 已有排行榜檔案:
             continue
 
-        排行榜 = 讀取排行榜檔案(副本設定)
+        # 正式抓取在收尾前已把批次成績及巡檢結果寫入來源，這些物件仍由 main
+        # 持有。重用 reports/fights/players 可避免同時常駐第二份全量資料。
+        # 只淺拷貝頂層欄位，避免補預設值改動呼叫端；未載入的副本與獨立
+        # --rebuild-public 仍由磁碟還原，且上方既有檔案檢查防止空副本曝光。
+        既有排行榜 = (既有排行榜索引 or {}).get(副本設定["key"])
+        if isinstance(既有排行榜, dict):
+            排行榜 = 正規化排行榜(既有排行榜, 副本設定)
+            報告索引 = 排行榜.get("reports")
+            if isinstance(報告索引, dict):
+                # 來源 writer 依 report code 排序後寫入分片；新抓取物件卻是插入
+                # 順序。只重建小型索引以保持完全同分時與磁碟重建相同的穩定順序，
+                # reports 內的所有戰鬥、玩家與量測摘要仍共用原物件。
+                排行榜["reports"] = dict(sorted(報告索引.items(), key=lambda 項目: str(項目[0])))
+        else:
+            排行榜 = 讀取排行榜檔案(副本設定)
         排行榜.setdefault("schema_version", 1)
         排行榜.setdefault("encounter", 建立副本摘要(副本設定))
         排行榜索引[副本設定["key"]] = 排行榜
@@ -7252,9 +7269,15 @@ def main() -> int:
             完整成功=not 延後副本鍵值,
         )
 
-    # 即使單次只更新部分副本，最後仍要以目前 data/rankings 全量重建 public/data，
-    # 讓公開排行榜、版本切片與衍生使用者資料維持同一批來源。
-    重建公開排行榜檔案()
+    # 批次成績與巡檢結果在上方已完成落地，重用同一批來源物件以免收尾時再
+    # 載入第二份全量排行榜。巡檢索引包含已讀取的停掃副本，啟用副本則與
+    # 副本處理狀態共用物件；未執行巡檢時，重建函式會自行補讀缺少的副本。
+    重建公開排行榜檔案(
+        既有排行榜索引={
+            副本鍵: 處理狀態["排行榜"]
+            for 副本鍵, 處理狀態 in (巡檢處理狀態索引 or 副本處理狀態).items()
+        },
+    )
 
     if gcd計算器.啟用:
         print(

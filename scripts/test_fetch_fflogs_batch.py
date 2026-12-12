@@ -3136,6 +3136,116 @@ class FetchFFLogsBatchTest(unittest.TestCase):
         )
 
 
+class 公開排行榜重用測試(unittest.TestCase):
+    def setUp(self) -> None:
+        暫存目錄 = tempfile.TemporaryDirectory()
+        self.addCleanup(暫存目錄.cleanup)
+        self.根目錄 = Path(暫存目錄.name)
+        self.副本清單 = [
+            {
+                "key": 副本鍵, "name": 副本鍵, "category": "零式",
+                "zone_id": 1, "encounter_id": 編號, "difficulty": 101,
+                "enabled": 編號 == 1,
+            }
+            for 編號, 副本鍵 in enumerate(("active", "disabled"), start=1)
+        ]
+        self.排行榜索引: dict[str, dict[str, Any]] = {}
+        for 副本 in self.副本清單:
+            報告索引 = {}
+            for 代碼 in ("shared", f"{副本['key']}-public", f"{副本['key']}-private"):
+                報告 = 建立測試排行榜報告(代碼)
+                戰鬥 = 報告["fights"][0]
+                戰鬥["encounter_id"] = 副本["encounter_id"]
+                戰鬥["players"][0]["name"] = 代碼
+                fflogs.套用物理戰鬥簽章(戰鬥)
+                if 代碼.endswith("-private"):
+                    報告["report_hidden"] = True
+                報告索引[代碼] = 報告
+            self.排行榜索引[副本["key"]] = {
+                "encounter": fflogs.建立副本摘要(副本),
+                "reports": 報告索引,
+                "updated_at": 1234,
+            }
+
+        原本全域失準 = set(fflogs.全域歷史失準報告代碼)
+
+        def 還原全域失準() -> None:
+            fflogs.全域歷史失準報告代碼.clear()
+            fflogs.全域歷史失準報告代碼.update(原本全域失準)
+
+        self.addCleanup(還原全域失準)
+        替身範圍 = contextlib.ExitStack()
+        self.addCleanup(替身範圍.close)
+        替身範圍.enter_context(patch.object(fflogs, "專案根目錄", self.根目錄))
+        替身範圍.enter_context(patch.object(fflogs, "讀取全部有效副本設定清單", return_value=self.副本清單))
+        替身範圍.enter_context(patch.object(fflogs, "寫入公開副本清單"))
+        替身範圍.enter_context(contextlib.redirect_stdout(io.StringIO()))
+
+    def 寫入測試來源(self) -> None:
+        for 副本 in self.副本清單:
+            fflogs.寫入_json(fflogs.排行榜檔案路徑(副本), self.排行榜索引[副本["key"]])
+
+    def 讀取公開產物(self) -> dict[str, Any]:
+        return {
+            路徑.relative_to(self.根目錄).as_posix(): json.loads(路徑.read_text(encoding="utf-8"))
+            for 路徑 in sorted((self.根目錄 / "public").rglob("*.json"))
+        }
+
+    def test_重用全部來源與獨立重建產物相同且不重讀或複製報告(self) -> None:
+        self.寫入測試來源()
+        fflogs.重建公開排行榜檔案()
+        獨立產物 = self.讀取公開產物()
+        原本來源 = copy.deepcopy(self.排行榜索引)
+        建置公開資料 = fflogs.建立公開排行榜
+
+        def 核對共用來源(排行榜: dict[str, Any], **選項: Any) -> dict[str, Any]:
+            原始排行榜 = self.排行榜索引[排行榜["encounter"]["key"]]
+            for 報告代碼, 報告 in 排行榜["reports"].items():
+                self.assertIs(報告, 原始排行榜["reports"][報告代碼])
+            return 建置公開資料(排行榜, **選項)
+
+        with (
+            patch.object(fflogs, "讀取排行榜檔案", side_effect=AssertionError("不可重新載入")),
+            patch.object(fflogs, "建立公開排行榜", 核對共用來源),
+        ):
+            fflogs.重建公開排行榜檔案(既有排行榜索引=self.排行榜索引)
+        self.assertEqual(self.讀取公開產物(), 獨立產物)
+        self.assertEqual(self.排行榜索引, 原本來源)
+
+    def test_補讀停用副本仍維持跨副本失準隱藏與Private差量(self) -> None:
+        # 同一 report 的異常證據可出現在重用或磁碟補讀任一側，必須先掃完整
+        # 來源再建公開資料，避免讀取順序讓另一個副本的該 report 重新曝光。
+        for 異常副本 in ("active", "disabled"):
+            with self.subTest(異常副本=異常副本):
+                for 排行榜 in self.排行榜索引.values():
+                    排行榜["reports"]["shared"]["fights"][0].pop("data_integrity", None)
+                self.排行榜索引[異常副本]["reports"]["shared"]["fights"][0]["data_integrity"] = {
+                    "calculation_version": 13, "status": "excluded", "hidden_from_public": True,
+                }
+                self.寫入測試來源()
+                fflogs.重建公開排行榜檔案()
+                獨立產物 = self.讀取公開產物()
+                with patch.object(fflogs, "讀取排行榜檔案", wraps=fflogs.讀取排行榜檔案) as 讀取:
+                    fflogs.重建公開排行榜檔案(
+                        既有排行榜索引={"active": self.排行榜索引["active"]},
+                    )
+                self.assertEqual([呼叫.args[0]["key"] for 呼叫 in 讀取.call_args_list], ["disabled"])
+                self.assertEqual(self.讀取公開產物(), 獨立產物)
+                for 副本鍵 in ("active", "disabled"):
+                    公開 = 獨立產物[f"public/data/rankings/{副本鍵}.json"]
+                    隱藏 = 獨立產物[f"public/data/all/rankings/{副本鍵}.json"]
+                    self.assertEqual([列["report_code"] for 列 in 公開["ranking_entries"]], [f"{副本鍵}-public"])
+                    self.assertEqual([列["report_code"] for 列 in 隱藏["ranking_entries"]], [f"{副本鍵}-private"])
+
+    def test_未落地副本不因記憶體物件出現在公開產物(self) -> None:
+        副本 = self.副本清單[0]
+        fflogs.寫入_json(fflogs.排行榜檔案路徑(副本), self.排行榜索引[副本["key"]])
+        with patch.object(fflogs, "讀取排行榜檔案", side_effect=AssertionError("不可讀未落地來源")):
+            fflogs.重建公開排行榜檔案(既有排行榜索引=self.排行榜索引)
+        self.assertEqual(len(self.讀取公開產物()), 2)
+        self.assertFalse(fflogs.排行榜檔案路徑(self.副本清單[1], public=True).exists())
+
+
 class 即時GCD記憶體測試(unittest.TestCase):
     def setUp(self) -> None:
         self.計算器 = fflogs.即時GCD覆蓋率計算器()
