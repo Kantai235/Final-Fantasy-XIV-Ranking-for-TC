@@ -62,23 +62,33 @@ class FetchFFLogsRuntimeTest(unittest.TestCase):
         副本清單 = [建立副本(鍵, 區域) for 鍵, 區域 in (
             ("completed", 901), ("interrupted", 902), ("unstarted", 903),
         )]
+        副本清單[1]["scan_start_date"] = "2026-01-01T00:00:00Z"
         停用副本 = {**建立副本("disabled", 904), "enabled": False}
         全部副本 = [*副本清單, 停用副本]
         新報告 = {
             "completed": ["Completed"],
-            "interrupted": ["Buffered", "Deferred"],
+            "interrupted": ["Backlog", "Buffered", "Deferred"],
             "unstarted": ["Later"],
         }
+        一天 = 24 * 60 * 60 * 1000
+        原副本掃描時間 = {副本["key"]: 原掃描時間 for 副本 in 全部副本}
+        原副本掃描時間["interrupted"] = 測試時間 - 30 * 一天
+        淺層查詢起點: dict[str, list[int]] = {}
         時鐘 = [0.0]
         首輪 = [True]
         已整理: list[str] = []
         舊報告: dict[str, dict[str, Any]] = {}
 
         def 模擬淺層掃描(
-            _session: Any, _認證池: Any, 副本: dict[str, Any], *_參數: Any, **_選項: Any,
+            _session: Any, _認證池: Any, 副本: dict[str, Any], 起始時間: int,
+            *_參數: Any, **_選項: Any,
         ) -> list[dict[str, Any]]:
+            淺層查詢起點.setdefault(副本["key"], []).append(起始時間)
             return [
-                {"code": 代碼, "startTime": 測試時間 - 2_000 + 序號}
+                {
+                    "code": 代碼,
+                    "startTime": 測試時間 - 20 * 一天 if 代碼 == "Backlog" else 測試時間 - 2_000 + 序號,
+                }
                 for 序號, 代碼 in enumerate(新報告[副本["key"]])
             ]
 
@@ -126,6 +136,7 @@ class FetchFFLogsRuntimeTest(unittest.TestCase):
                 "執行收尾保留秒數": 10,
                 "執行開始時間": 0.0,
                 "排行榜批次寫入報告數": 25,
+                "增量掃描回溯小時": 24,
                 "全域歷史失準報告代碼": set(),
             }.items():
                 替換.enter_context(patch.object(fflogs, 名稱, 值))
@@ -179,7 +190,7 @@ class FetchFFLogsRuntimeTest(unittest.TestCase):
                 fflogs.寫入排行榜檔案(副本, {"reports": {舊代碼: copy.deepcopy(舊報告[鍵])}})
                 舊報告[鍵] = fflogs.讀取排行榜檔案(副本)["reports"][舊代碼]
                 初始狀態["encounters"][鍵] = {
-                    "last_scanned_at": 原掃描時間,
+                    "last_scanned_at": 原副本掃描時間[鍵],
                     "checked_reports": {舊代碼: {"status": "saved", "processed_at": 原掃描時間}},
                 }
             fflogs.寫入狀態檔案(初始狀態)
@@ -195,12 +206,14 @@ class FetchFFLogsRuntimeTest(unittest.TestCase):
             self.assertEqual(狀態["last_scanned_at"], 原掃描時間)
             self.assertEqual(狀態["encounters"]["completed"]["last_scanned_at"], 測試時間)
             for 鍵 in ("interrupted", "unstarted"):
-                self.assertEqual(狀態["encounters"][鍵]["last_scanned_at"], 原掃描時間)
+                self.assertEqual(狀態["encounters"][鍵]["last_scanned_at"], 原副本掃描時間[鍵])
             中斷狀態 = 狀態["encounters"]["interrupted"]
             self.assertEqual(中斷狀態["active_scan"]["current_report_code"], "Deferred")
             self.assertTrue(中斷狀態["active_scan"]["time_budget_exhausted"])
             self.assertEqual(中斷狀態["checked_reports"]["Buffered"]["status"], "saved")
             self.assertNotIn("Deferred", 中斷狀態["checked_reports"])
+            self.assertNotIn("Backlog", 中斷狀態["checked_reports"])
+            self.assertEqual(狀態["last_run_stats"]["encounters"]["interrupted"]["candidate_reports"], 3)
             重建.assert_called_once()
             self.assertEqual(
                 set(重建.call_args.kwargs["既有排行榜索引"]),
@@ -224,12 +237,14 @@ class FetchFFLogsRuntimeTest(unittest.TestCase):
                 預期 = {f"Old{鍵}"} | 本輪已落地[鍵]
                 self.assertEqual(公開代碼, 預期)
 
-            # 第二輪直接讀剛才落地的真實分片，必須略過已完成報告並補完剩餘兩份。
+            # 近期報告先落地，原本在清單開頭的歷史積欠仍保留。第二輪略過已完成
+            # 的近期報告，再處理剩餘近期與歷史；同一副本的原掃描起點不可被跳過。
             首輪[0] = False
             時鐘[0] = 0.0
             self.assertEqual(fflogs.main(), 0, 輸出.getvalue())
             self.assertEqual(重建來源讀取, [["disabled"], ["disabled"]])
-            self.assertEqual(已整理, ["Completed", "Buffered", "Deferred", "Later"])
+            self.assertEqual(已整理, ["Completed", "Buffered", "Deferred", "Backlog", "Later"])
+            self.assertEqual(淺層查詢起點["interrupted"], [原副本掃描時間["interrupted"] - 一天] * 2)
             最終狀態 = fflogs.讀取狀態檔案()
             self.assertTrue(最終狀態["last_run_completed"])
             self.assertFalse(最終狀態["last_run_stats"]["time_budget_exhausted"])

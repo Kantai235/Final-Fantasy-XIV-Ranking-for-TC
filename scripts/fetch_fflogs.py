@@ -1560,6 +1560,27 @@ def 合併淺層報告列表(
     return 合併後列表
 
 
+def 排定深層報告優先序(
+    報告列表: list[dict[str, Any]],
+    指定報告代碼: set[str],
+    掃描結束時間戳記: int,
+) -> list[dict[str, Any]]:
+    # 未完成副本的 last_scanned_at 可能落後數月，recent 來源因此也包含整段積欠。
+    # 明確申請先處理，再以本輪時間判斷真正近期的報告；其餘維持原順序補齊。
+    # 只調整順序，不刪候選、不推進掃描點，讓短時間預算仍能同時收錄新資料與續補歷史。
+    近期起點 = 掃描結束時間戳記 - 增量掃描回溯小時 * 60 * 60 * 1000
+
+    def 優先序(報告: dict[str, Any]) -> int:
+        if str(報告.get("code") or "") in 指定報告代碼:
+            return 0
+        開始時間 = 轉_int_or_none(報告.get("startTime"))
+        if 開始時間 is not None and 近期起點 <= 開始時間 <= 掃描結束時間戳記:
+            return 1
+        return 2
+
+    return sorted(報告列表, key=優先序)
+
+
 def 同區報告已完成檢查(
     報告代碼: str,
     同區副本清單: list[dict[str, Any]],
@@ -5600,14 +5621,18 @@ def 報告處理記錄可重試(記錄: Any) -> bool:
     if 處理狀態 != 無通關報告狀態 or 無通關報告重試毫秒 <= 0:
         return False
 
-    處理時間戳記 = 轉_int_or_none(記錄.get("processed_at"))
-    if 處理時間戳記 is None:
+    首次無通關時間 = 轉_int_or_none(記錄.get("first_no_clear_at"))
+    if 首次無通關時間 is None:
+        首次無通關時間 = 轉_int_or_none(記錄.get("processed_at"))
+    if 首次無通關時間 is None:
         return False
 
     # FFLogs report 可能在上傳過程中先出現在 reports 清單，實際通關 fight 則稍後才匯出完成。
     # `skipped_no_clear` 因此不能立刻成為永久快取；只在近期重試窗內放行深層查詢，
     # 讓 workflow 能補抓 HtgYr71cqz3K2LwC 這類「先被掃到、後來才有 kill」的紀錄。
-    return 處理時間戳記 + 無通關報告重試毫秒 >= 現在毫秒()
+    # 使用固定首次檢查時間，避免積欠區間每輪都遇到同一份 no-clear 報告時，
+    # processed_at 隨最後查詢更新，讓原本 24 小時的重試窗被無限延長。
+    return 首次無通關時間 + 無通關報告重試毫秒 >= 現在毫秒()
 
 
 def 報告處理記錄已套用絕本通關規則(記錄: Any) -> bool:
@@ -5868,6 +5893,20 @@ def 標記報告處理狀態(
     }
     if 額外內容:
         記錄.update(額外內容)
+
+    if 處理狀態 == 無通關報告狀態:
+        首次無通關時間 = 現在時間戳記
+        for 既有記錄 in (已處理報告.get(報告代碼), 已檢查報告.get(報告代碼)):
+            if not isinstance(既有記錄, dict) or 既有記錄.get("status") != 無通關報告狀態:
+                continue
+            既有起點 = 轉_int_or_none(既有記錄.get("first_no_clear_at"))
+            if 既有起點 is None:
+                既有起點 = 轉_int_or_none(既有記錄.get("processed_at"))
+            if 既有起點 is not None:
+                首次無通關時間 = min(首次無通關時間, 既有起點)
+        # processed_at 仍記錄最後查詢；舊 checkpoint 只在再次檢查時補上固定起點。
+        # 人工指定可穿透快取重新查詢，但相同 no-clear 不另開無期限的自動重試窗。
+        記錄["first_no_clear_at"] = 首次無通關時間
 
     已處理報告[報告代碼] = 記錄
     已檢查報告[報告代碼] = dict(記錄)
@@ -6851,6 +6890,13 @@ def main() -> int:
                 f"已知略過 {歷史候選統計['skipped_known']}，延後 {歷史候選統計['deferred']}）。"
             )
 
+        # 必須在前綴快轉與 active_scan 恢復前調整；兩者仍逐筆驗證 checkpoint，
+        # 因此插到前方的新報告或人工申請不會被舊 current_report_index 略過。
+        淺層報告列表 = 排定深層報告優先序(
+            淺層報告列表,
+            重抓報告代碼 | 只處理報告代碼,
+            掃描結束時間戳記,
+        )
         目前處理狀態["candidate_reports"] = len(淺層報告列表)
         目前處理狀態["china_region_reports"] = sum(
             1 for 報告 in 淺層報告列表 if 是否中國區域報告(報告)

@@ -1407,6 +1407,68 @@ class FetchFFLogsBatchTest(unittest.TestCase):
 
         self.assertEqual(起始索引, 1)
 
+    def test_深層排序優先人工及真正近期且完整保留原候選(self) -> None:
+        結束時間 = 1_000_000_000
+        一天 = 24 * 60 * 60 * 1000
+        報告列表 = [
+            {"code": "old-a", "startTime": 結束時間 - 90 * 一天, "_scan_source": "recent"},
+            {"code": "old-b", "startTime": 結束時間 - 30 * 一天},
+            {"code": "recent-boundary", "startTime": 結束時間 - 一天},
+            {"code": "recent-now", "startTime": 結束時間},
+            {"code": "manual-old", "startTime": 結束時間 - 60 * 一天},
+            {"code": "missing-time"},
+            {"code": "future", "startTime": 結束時間 + 1},
+            {"code": "history", "startTime": 結束時間 - 120 * 一天, "_scan_source": "history"},
+            {"code": "manual-recent", "startTime": 結束時間 - 1},
+        ]
+        原始內容 = copy.deepcopy(報告列表)
+        with patch.object(fflogs, "增量掃描回溯小時", 24):
+            結果 = fflogs.排定深層報告優先序(
+                報告列表, {"manual-old", "manual-recent"}, 結束時間,
+            )
+        self.assertEqual([報告["code"] for 報告 in 結果], [
+            "manual-old", "manual-recent", "recent-boundary", "recent-now",
+            "old-a", "old-b", "missing-time", "future", "history",
+        ])
+        self.assertEqual(報告列表, 原始內容)
+        self.assertCountEqual([id(報告) for 報告 in 結果], [id(報告) for 報告 in 報告列表])
+
+    def test_重排後恢復不得略過新近期報告或已知人工重抓(self) -> None:
+        結束時間 = 1_000_000_000
+        副本 = {"key": "ultimate_futures_rewritten"}
+        原掃描起點 = 1_000
+        前次進度 = {
+            "stage": fflogs.深層掃描階段名稱,
+            "scan_start_at": 原掃描起點,
+            "current_report_code": "old-b",
+            "current_report_index": 2,
+            "total_reports": 3,
+        }
+        原始報告 = [
+            {"code": "old-a", "startTime": 10_000},
+            {"code": "old-b", "startTime": 20_000},
+            {"code": "old-c", "startTime": 30_000},
+            {"code": "recent-known", "startTime": 結束時間 - 1_000},
+            {"code": "recent-new", "startTime": 結束時間},
+        ]
+        已知 = {副本["key"]: {"old-a", "old-b", "recent-known"}}
+        for 強制代碼, 預期索引, 預期代碼 in [
+            (set(), 1, "recent-new"),
+            ({"old-b"}, 0, "old-b"),
+        ]:
+            with self.subTest(強制代碼=強制代碼), patch.object(fflogs, "增量掃描回溯小時", 24):
+                報告列表 = fflogs.排定深層報告優先序(原始報告, 強制代碼, 結束時間)
+                前綴 = fflogs.取得已處理報告前綴快轉索引(
+                    報告列表, [副本], 已知, 強制處理報告代碼=強制代碼,
+                )
+                恢復, _說明 = fflogs.取得深層掃描恢復起始索引(
+                    {}, 副本, 報告列表, [副本], 已知, 原掃描起點,
+                    強制處理報告代碼=強制代碼, 前次即時進度=前次進度,
+                )
+                self.assertEqual(max(前綴, 恢復), 預期索引)
+                self.assertEqual(報告列表[預期索引]["code"], 預期代碼)
+                self.assertEqual(前次進度["scan_start_at"], 原掃描起點)
+
     def test_processed_prefix_fast_forward_does_not_skip_forced_report(self) -> None:
         起始索引 = fflogs.取得已處理報告前綴快轉索引(
             [{"code": "r1"}, {"code": "r2"}, {"code": "r3"}],
@@ -1870,6 +1932,105 @@ class FetchFFLogsBatchTest(unittest.TestCase):
         self.assertIn("recent-no-clear", 嚴格已知)
         self.assertIn("old-no-clear", 嚴格已知)
         self.assertIn("done", 嚴格已知)
+
+    def test_無通關重試窗口固定且分片還原後不延長(self) -> None:
+        副本 = {"key": "runtime"}
+        起點 = 1_000_000_000
+        一小時 = 60 * 60 * 1000
+        狀態: dict[str, Any] = {}
+        with tempfile.TemporaryDirectory(prefix="fflogs-no-clear-") as 暫存:
+            with (
+                patch.object(fflogs, "狀態檔案路徑", Path(暫存) / "state.json"),
+                patch.object(fflogs, "現在毫秒", return_value=起點) as 時鐘,
+                patch.object(fflogs, "無通關報告重試毫秒", 24 * 一小時),
+            ):
+                for 小時 in (0, 3, 23, 24, 25):
+                    時鐘.return_value = 起點 + 小時 * 一小時
+                    fflogs.標記報告處理狀態(狀態, 副本, "NoClear", fflogs.無通關報告狀態)
+                    狀態 = fflogs.讀取狀態檔案()
+                    紀錄 = 狀態["encounters"]["runtime"]["checked_reports"]["NoClear"]
+                    self.assertEqual(紀錄["first_no_clear_at"], 起點)
+                    self.assertEqual(紀錄["processed_at"], 時鐘.return_value)
+                    self.assertEqual(fflogs.報告處理記錄可重試(紀錄), 小時 <= 24)
+
+                # 25 小時後的人工重抓仍允許執行，只是不替相同 no-clear 重開自動窗口。
+                with patch.object(fflogs, "讀取排行榜檔案", return_value={"reports": {}}):
+                    已知 = fflogs.讀取已處理報告代碼(狀態, 副本)
+                self.assertIn("NoClear", 已知)
+                self.assertEqual(fflogs.取得已處理報告前綴快轉索引(
+                    [{"code": "NoClear"}], [副本], {"runtime": 已知},
+                    強制處理報告代碼={"NoClear"},
+                ), 0)
+
+    def test_舊無通關checkpoint沿用原處理時間且不影響未完整匯出(self) -> None:
+        副本 = {"key": "runtime"}
+        起點 = 1_000_000_000
+        一小時 = 60 * 60 * 1000
+        舊紀錄 = {"status": fflogs.無通關報告狀態, "processed_at": 起點}
+        狀態 = {"encounters": {"runtime": {"checked_reports": {"Legacy": 舊紀錄}}}}
+        with (
+            patch.object(fflogs, "現在毫秒", return_value=起點 + 25 * 一小時),
+            patch.object(fflogs, "無通關報告重試毫秒", 24 * 一小時),
+        ):
+            fflogs.標記報告處理狀態(
+                狀態, 副本, "Legacy", fflogs.無通關報告狀態, 立即寫入=False,
+            )
+            紀錄 = 狀態["encounters"]["runtime"]["checked_reports"]["Legacy"]
+            self.assertEqual(紀錄["first_no_clear_at"], 起點)
+            self.assertFalse(fflogs.報告處理記錄可重試(紀錄))
+            fflogs.標記報告處理狀態(
+                狀態, 副本, "Legacy", fflogs.報告尚未完整匯出狀態, 立即寫入=False,
+            )
+            紀錄 = 狀態["encounters"]["runtime"]["checked_reports"]["Legacy"]
+            self.assertNotIn("first_no_clear_at", 紀錄)
+            self.assertTrue(fflogs.報告處理記錄可重試(紀錄))
+
+    def test_新舊state合併保留首次無通關時間(self) -> None:
+        起點 = 1_000_000_000
+        一小時 = 60 * 60 * 1000
+        固定窗口紀錄 = {
+            "status": fflogs.無通關報告狀態,
+            "first_no_clear_at": 起點,
+            "processed_at": 起點 + 23 * 一小時,
+        }
+        舊格式較新紀錄 = {
+            "status": fflogs.無通關報告狀態,
+            "processed_at": 起點 + 25 * 一小時,
+        }
+        for 內嵌, 分片 in (
+            (固定窗口紀錄, 舊格式較新紀錄),
+            (舊格式較新紀錄, 固定窗口紀錄),
+        ):
+            with self.subTest(內嵌有固定窗口="first_no_clear_at" in 內嵌):
+                合併 = fflogs.state_store.merge_checked_reports({"Report": 內嵌}, {"Report": 分片})
+                self.assertEqual(合併["Report"]["first_no_clear_at"], 起點)
+                self.assertEqual(合併["Report"]["processed_at"], 起點 + 25 * 一小時)
+                with (
+                    patch.object(fflogs, "現在毫秒", return_value=起點 + 25 * 一小時),
+                    patch.object(fflogs, "無通關報告重試毫秒", 24 * 一小時),
+                ):
+                    self.assertFalse(fflogs.報告處理記錄可重試(合併["Report"]))
+
+    def test_已存成績不因無通關重查checkpoint消失(self) -> None:
+        副本 = {"key": "runtime"}
+        狀態 = {"encounters": {"runtime": {"checked_reports": {
+            "Saved": {"status": "saved", "processed_at": 1_000},
+        }}}}
+        排行榜 = {"reports": {"Saved": 建立測試排行榜報告("Saved")}}
+        原始排行榜 = copy.deepcopy(排行榜)
+        with (
+            patch.object(fflogs, "現在毫秒", return_value=10_000),
+            patch.object(fflogs, "讀取排行榜檔案", return_value=排行榜),
+        ):
+            fflogs.標記報告處理狀態(
+                狀態, 副本, "Saved", fflogs.無通關報告狀態, 立即寫入=False,
+            )
+            self.assertIn("Saved", fflogs.讀取已處理報告代碼(狀態, 副本))
+        self.assertEqual(排行榜, 原始排行榜)
+        self.assertEqual(
+            狀態["encounters"]["runtime"]["checked_reports"]["Saved"]["first_no_clear_at"],
+            10_000,
+        )
 
     def test_ultimate_known_report_without_clear_rule_revision_needs_history_recheck(self) -> None:
         副本設定 = {"key": "ultimate_bahamut", "category": "絕", "encounter_id": 1073}

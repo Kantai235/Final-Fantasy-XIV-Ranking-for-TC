@@ -237,3 +237,8 @@
 2. 正式更新以全流程 3 小時內完成為目標，2026-12-12 已將 repository variable `FFLOGS_MAX_RUNTIME_SECONDS` 從 `14400` 恢復為 `6000`，收尾保留維持 `900` 秒。時間不足仍透過既有預算例外保存批次與 `active_scan`，未完成副本不得推進掃描點。軟預算不包含所有後續 CPU／磁碟收尾時間，不能將它宣稱為整輪硬上限。
 3. 抓取步驟每分鐘記錄系統可用記憶體及程序 RSS，結束後將 GNU time 的耗時、最高 RSS 與結束碼寫入 Step Summary。量測不得印出程序參數、環境變數或憑證；runner 失聯仍需核對 GitHub annotation 與量測，不能只憑無 traceback 就斷言是 OOM。
 4. 抓取收尾的公開排行榜重建可重用同輪已落地的排行榜物件，包含巡檢已載入的停用副本，避免主流程與重建器同時持有兩份全量來源。缺少的副本及獨立 `--rebuild-public` 仍從磁碟載入；先收集全部副本的歷史隱藏規則再輸出，完整保留公開／hidden delta 語意。
+
+### Q. 2026-12-12 近期報告優先與無通關重試期限
+
+1. 各副本合併候選後，深查採「明確指定報告 → 本輪截止前 incremental_lookback_hours → 其餘原順序」穩定分組，之後才驗證已處理前綴與 active_scan 續跑位置。近期優先範圍不受落後的 last_scanned_at 影響；不得丟棄積欠候選或假設排序完成就能推進掃描點。淺層掃描仍在深查前執行，這項調整不保證人工申請在淺層限流前完成。
+2. skipped_no_clear 以固定 first_no_clear_at 計算自動重試期限，舊 checkpoint 退回 processed_at；再次判定無通關時保留原起點，processed_at 仍記錄最後處理時間。明確重抓穿透快取、report_incomplete 可重試及既有 saved 歷史保護不變。新增欄位只擴充 checkpoint，不更動排行榜、fight 或 player 契約。

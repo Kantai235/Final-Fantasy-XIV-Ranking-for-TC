@@ -92,7 +92,7 @@ npm run fetch:honey-fans
 
 | 策略 | 預設脈絡 |
 | --- | --- |
-| 近期掃描 | `incremental_lookback_hours=24`，讓最近一天的 no-clear / incomplete report 重新深查。 |
+| 近期掃描 | `incremental_lookback_hours=24`；深層候選先處理人工重抓及本輪截止前 24 小時報告，再依原順序接續舊候選。no-clear 只在固定首次判定起點後的重試窗內自動重查，incomplete 保持可重試。 |
 | 延遲掃描 | workflow 預設掃 24-72 小時前的 reports，一般只選 state 與排行榜都沒見過的新 report；UCoB 通關規則重判例外會重查需要更新 `clear_rule_revision` 的既有 report。 |
 | 歷史補查 | workflow 預設每輪掃 1 個 168 小時視窗，最多選入 600 份深層候選，且同一 zone/difficulty 群組最多 150 份，抓回後來才公開或延後匯出的 logs。 |
 | 公開狀態重查 | 一般掃描前先處理 `FFLOGS_VISIBILITY_REVIEW_REPORT_CODES`，只確認指定 report 的可見度，不重抓玩家戰鬥資料。 |
@@ -114,6 +114,10 @@ npm run fetch:honey-fans
 - `FFLOGS_EXISTING_REPORT_STATUS_CHECK_ENABLED`、`FFLOGS_EXISTING_REPORT_STATUS_CHECK_LIMIT`：控制既有 report 的例行狀態巡檢。
 - `FFLOGS_FETCH_GCD_COVERAGE_ENABLED`、`FFLOGS_FETCH_GCD_COVERAGE_MAX_FIGHTS_PER_RUN`：控制新 report 落地時的 GCD 即時計算。
 - `FFLOGS_RECENT_GCD_BACKFILL_REPORT_LIMIT`：控制 workflow 每輪補最新 GCD 空洞的 report 數；這段不套用 stateful cutoff，預設 `25`，設為 `0` 可暫停。
+
+各副本合併近期、延遲與歷史候選後，先依「指定重抓／指定代碼 → 本輪截止前 `incremental_lookback_hours` → 其餘原順序」穩定分組，再驗證已完成前綴與續跑位置。判斷近期優先序使用本輪時間，不使用可能落後數月的 `last_scanned_at`；舊候選全部保留，未完成副本仍不推進掃描點。這只調整深查優先序，仍須先完成該副本的淺層候選查詢，不能視為人工申請的獨立執行保證。
+
+`skipped_no_clear` 的重試窗以固定 `first_no_clear_at` 計算；舊 checkpoint 沒有此欄位時退回既有 `processed_at`，第一次再次寫入時固定該起點。後續無通關檢查只更新最後處理時間，不延長自動重試資格，避免未追完的舊掃描窗反覆消耗 API。明確指定重抓仍可穿透快取，`report_incomplete` 的可重試語意不變。
 
 單次 `fetch_fflogs.py` 執行內，report code 是深層檢查去重單位；`masterData.actors` 的繁中服玩家判斷會寫入本輪記憶體快取，避免同一 report code 來自不同掃描來源時重複打 FFLogs API。
 
