@@ -2824,9 +2824,6 @@ class 即時GCD覆蓋率計算器:
         self._metadata_已載入 = False
         self._status_store = gcd_core.StatusMetadataStore()
         self._status_metadata_已載入 = False
-        self._graph_cache: dict[tuple[str, int, float, float], dict[str, Any]] = {}
-        self._damage_event_cache: dict[tuple[str, int, float, float], list[dict[str, Any]]] = {}
-        self._raw_event_cache: dict[tuple[str, int, float, float], list[dict[str, Any]]] = {}
         self.checked_at_iso = 毫秒轉_iso(現在毫秒()) or ""
 
     def 可查詢下一場(self) -> bool:
@@ -2886,18 +2883,15 @@ class 即時GCD覆蓋率計算器:
         self.已查詢戰鬥數 += 1
         gcd_denominator_ms = gcd_core.gcd_pull_duration_ms(戰鬥, start_time, end_time)
         gcd_start_time = gcd_core.gcd_pull_start_time_ms(戰鬥, start_time, end_time)
-        graph_cache_key = (報告代碼, fight_id, start_time, end_time)
+        # 一次呼叫已包含同場所有玩家，原始 graph/events 只需在本場共用。
+        # 計算器會存活整輪抓取，若把每場原始事件留在 self，數十至數百場後會
+        # 累積大量記憶體。只保留區域參照，正常完成或例外離開後皆不由計算器持有。
+        raw_events: list[dict[str, Any]] | None = None
         try:
-            base_graph = self._graph_cache.get(graph_cache_key)
-            if base_graph is None:
-                base_graph = gcd_core.query_fight_casts_graph(執行_graphql, session, 認證池, 報告代碼, 戰鬥)
-                self._graph_cache[graph_cache_key] = base_graph
+            base_graph = gcd_core.query_fight_casts_graph(執行_graphql, session, 認證池, 報告代碼, 戰鬥)
             graph = base_graph
             if 副本設定.get("key") == "unreal_byakko":
-                events = self._damage_event_cache.get(graph_cache_key)
-                if events is None:
-                    events = gcd_core.query_fight_damage_done_events(執行_graphql, session, 認證池, 報告代碼, 戰鬥)
-                    self._damage_event_cache[graph_cache_key] = events
+                events = gcd_core.query_fight_damage_done_events(執行_graphql, session, 認證池, 報告代碼, 戰鬥)
                 windows = gcd_core.infer_main_target_damage_downtime_windows(events)
                 if windows:
                     graph = dict(graph)
@@ -2922,10 +2916,8 @@ class 即時GCD覆蓋率計算器:
                 gcd_core.should_use_raw_events_for_gcd(str(副本設定.get("key") or ""), job)
                 and self.載入狀態資料()
             ):
-                raw_events = self._raw_event_cache.get(graph_cache_key)
                 if raw_events is None:
                     raw_events = gcd_core.query_fight_raw_events(執行_graphql, session, 認證池, 報告代碼, 戰鬥)
-                    self._raw_event_cache[graph_cache_key] = raw_events
                 friendly_ids = {
                     friendly_id
                     for friendly_id in (gcd_core.to_int(隊友.get("fflogs_id")) for 隊友 in 玩家列表)

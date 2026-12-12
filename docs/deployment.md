@@ -33,6 +33,10 @@ Worker 預設 `ENABLED=false`，不能只發布移除原生排程的 workflow �
 
 30 分鐘是空閒時的觸發目標，不是完成更新的保證；一輪抓取、回補、建置與發布超過一小時時，下一輪會等待它結束。公開更新狀態以選填的 Cloudflare 排程欄位描述檢查頻率，FAQ 不再推算固定第 17／47 分的精確下一輪時間；舊版狀態資料仍可讀取。
 
+全流程以 3 小時內完成為維運目標。2026-12-12 核對正式設定時，發現 repository variable `FFLOGS_MAX_RUNTIME_SECONDS=14400` 覆蓋版控的 6000 秒預設，使主抓取耗時約 229–239 分鐘，整輪約 295–310 分鐘。該變數已恢復為 `6000`，保留 `FFLOGS_RUNTIME_GRACE_SECONDS=900`，其餘回補額度維持原設定。這是可續跑的軟預算，未完成副本保留 `active_scan`，全量資料收尾與外部服務等待仍可能增加耗時，需以完整 run 的實測判定是否達標。
+
+近期失敗 run 的 GitHub annotation 為 runner 失聯，沒有 Python traceback。即時 GCD 計算改為只在單場函式內共用 Casts graph 與原始事件，完成後釋放，避免最多 150 場事件留在整輪記憶體中。同場玩家仍只查詢一次，各場衍生結果、演算法及歷史資料契約不變。抓取步驟每分鐘記錄系統記憶體與最大程序 RSS，正常結束後以 GNU time 將耗時、最高 RSS 與結束碼寫入 Step Summary，供後續追查失聯及資源成長。
+
 工作流程摘要：
 
 1. 以 `fetch-depth: 1` 的 partial clone checkout 主 repo 目前程式碼；不下載遷移前的資料歷史。
@@ -146,7 +150,7 @@ Worker 預設 `ENABLED=false`，不能只發布移除原生排程的 workflow �
 
 `VITE_USER_DATA_FALLBACK_BASE_URLS` 已由前端支援，但目前兩條 workflow 尚未傳入此變數；若部署需要自訂備援來源，必須同步在正式更新與緊急部署的 Vite build `env` 加入它，不能只在 repository variables 建立同名值。`VITE_FFLOGS_REPORT_STATUS_WEB_APP_URL` 目前也使用版控內預設 URL，workflow 沒有傳入時不影響建置；只有更換 Apps Script deployment ID 時才需要同步 build env。
 
-workflow 預設掃全部地區候選 report，近期 24 小時完整重查，24-72 小時一般只選未知 report；UCoB 通關規則重判是例外，尚未寫入目前 `clear_rule_revision` 的既有 report 仍會重新深查。歷史補查則以每輪 1 個 168 小時視窗、最多 600 份深層候選且同一 zone/difficulty 群組最多 150 份的設定檢查更舊時間窗是否有新的公開 logs 可抓取，同時對新落地 fight 即時計算 GCD 覆蓋率。主排行榜更新的時間目標是落在 GitHub-hosted runner 6 小時硬上限內；正式排程預設 `FFLOGS_MAX_RUNTIME_SECONDS=6000` 與 `FFLOGS_RUNTIME_GRACE_SECONDS=900`，遇到長冷卻時會保留 `active_scan` 續跑位置，讓後續資料建置與 Data snapshot 發布仍能在同一輪完成。Honey B. Lovely 粉絲榜另以 `HONEY_FANS_*` variables 控制近期掃描天數、每輪歷史檢查上限與查詢切窗，預設為近 3 天、每輪 200 場、24 小時切窗。
+workflow 預設掃全部地區候選 report，近期 24 小時完整重查，24-72 小時一般只選未知 report；UCoB 通關規則重判是例外，尚未寫入目前 `clear_rule_revision` 的既有 report 仍會重新深查。歷史補查則以每輪 1 個 168 小時視窗、最多 600 份深層候選且同一 zone/difficulty 群組最多 150 份的設定檢查更舊時間窗是否有新的公開 logs 可抓取，同時對新落地 fight 即時計算 GCD 覆蓋率。主排行榜更新的全流程時間目標為 3 小時內；正式排程預設 `FFLOGS_MAX_RUNTIME_SECONDS=6000` 與 `FFLOGS_RUNTIME_GRACE_SECONDS=900`，遇到長冷卻時會保留 `active_scan` 續跑位置，讓後續資料建置與 Data snapshot 發布仍能在同一輪完成。Honey B. Lovely 粉絲榜另以 `HONEY_FANS_*` variables 控制近期掃描天數、每輪歷史檢查上限與查詢切窗，預設為近 3 天、每輪 200 場、24 小時切窗。
 
 坦補支援統計的 stateful 歷史回補預設每輪 25 份，固定切點為 `2026-07-28T05:00:00Z`；設 `FFLOGS_SUPPORT_METRICS_BACKFILL_REPORT_LIMIT=0` 可暫停。戰鬥完整性歷史回補已從正式 workflow 移除；既有來源中的 `hidden_from_public` 結果仍依歷史相容規則保留。
 

@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import copy
 import contextlib
+import gc
 import io
 import json
 import tempfile
 import unittest
+import weakref
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock, patch
 
@@ -3131,6 +3134,129 @@ class FetchFFLogsBatchTest(unittest.TestCase):
             refreshed_report["fights"][0]["data_integrity"],
             existing_report["fights"][0]["data_integrity"],
         )
+
+
+class 即時GCD記憶體測試(unittest.TestCase):
+    def setUp(self) -> None:
+        self.計算器 = fflogs.即時GCD覆蓋率計算器()
+        self.計算器.啟用 = True
+        self.計算器.戰鬥上限 = 2
+        self.計算器._metadata_已載入 = True
+        self.計算器._status_metadata_已載入 = True
+        技能 = fflogs.gcd_core.ActionMetadata(
+            action_id=100,
+            name="測試 GCD",
+            action_category_id=3,
+            cast_ms=0,
+            recast_ms=2500,
+            recast_speed_adjusted=False,
+        )
+        self.計算器._metadata_store = SimpleNamespace(get=lambda 技能ID: 技能 if 技能ID == 100 else None)
+        self.計算器._status_store = SimpleNamespace(unable_to_act_status_ids=lambda: set())
+        self.原始資料參照: list[Any] = []
+        self.查詢次數 = {"graph": 0, "damage": 0, "raw": 0}
+
+        # 用弱參照檢查生命週期，不靠私有快取名稱判斷。查詢替身只保存弱參照，
+        # 避免 Mock 的呼叫歷史自己持有 raw events，掩蓋正式計算器的洩漏。
+        class 可追蹤字典(dict):
+            pass
+
+        class 可追蹤列表(list):
+            pass
+
+        def 取得Graph(*_參數: Any) -> dict[str, Any]:
+            self.查詢次數["graph"] += 1
+            資料 = 可追蹤字典(combatTime=10_000)
+            self.原始資料參照.append(weakref.ref(資料))
+            return 資料
+
+        def 取得承傷事件(*_參數: Any) -> list[dict[str, Any]]:
+            self.查詢次數["damage"] += 1
+            資料 = 可追蹤列表()
+            self.原始資料參照.append(weakref.ref(資料))
+            return 資料
+
+        def 取得原始事件(*_參數: Any) -> list[dict[str, Any]]:
+            self.查詢次數["raw"] += 1
+            資料 = 可追蹤列表([
+                {"type": "cast", "timestamp": 1000, "sourceID": 1, "abilityGameID": 100},
+                {"type": "cast", "timestamp": 1000, "sourceID": 2, "abilityGameID": 100},
+                {"type": "cast", "timestamp": 4000, "sourceID": 2, "abilityGameID": 100},
+            ])
+            self.原始資料參照.append(weakref.ref(資料))
+            return 資料
+
+        替身範圍 = contextlib.ExitStack()
+        self.addCleanup(替身範圍.close)
+        for 名稱, 替身 in (
+            ("query_fight_casts_graph", 取得Graph),
+            ("query_fight_damage_done_events", 取得承傷事件),
+            ("query_fight_raw_events", 取得原始事件),
+        ):
+            替身範圍.enter_context(patch.object(fflogs.gcd_core, 名稱, 替身))
+        替身範圍.enter_context(contextlib.redirect_stdout(io.StringIO()))
+        替身範圍.enter_context(contextlib.redirect_stderr(io.StringIO()))
+
+    def 補齊測試戰鬥(self, 場次: int) -> list[dict[str, Any]]:
+        玩家列表 = [{"fflogs_id": 1, "job": "Dragoon"}, {"fflogs_id": 2, "job": "Dragoon"}]
+        self.計算器.補齊戰鬥玩家GCD覆蓋率(
+            object(), object(), "測試報告", {"key": "unreal_byakko"},
+            {"fight_id": 場次, "start_time": 0, "end_time": 10_000}, 玩家列表,
+        )
+        return 玩家列表
+
+    def 確認原始資料已釋放(self) -> None:
+        gc.collect()
+        self.assertTrue(self.原始資料參照)
+        self.assertTrue(all(參照() is None for 參照 in self.原始資料參照))
+
+    def test_同場玩家共用查詢且兩場結束釋放原始資料(self) -> None:
+        for 場次 in (1, 2):
+            玩家列表 = self.補齊測試戰鬥(場次)
+            # 實際走純計算函式，確認 sourceID 隔離與既有 2.5 秒 GCD 數值。
+            self.assertEqual([玩家["gcd_coverage"]["percent"] for 玩家 in 玩家列表], [25.0, 50.0])
+            self.assertEqual(self.查詢次數, {"graph": 場次, "damage": 場次, "raw": 場次})
+            self.確認原始資料已釋放()
+
+        self.assertEqual(self.計算器.建立統計()["players_updated"], 4)
+        self.assertEqual(self.計算器.建立統計()["fights_queried"], 2)
+        上限後玩家 = self.補齊測試戰鬥(3)
+        self.assertTrue(all("gcd_coverage" not in 玩家 for 玩家 in 上限後玩家))
+        self.assertEqual(self.查詢次數, {"graph": 2, "damage": 2, "raw": 2})
+
+    def test_查詢失敗釋放已取得Graph且下一場能重試(self) -> None:
+        def 查詢失敗(*_參數: Any) -> None:
+            raise RuntimeError("模擬暫時性查詢失敗")
+
+        with patch.object(fflogs.gcd_core, "query_fight_damage_done_events", 查詢失敗):
+            玩家列表 = self.補齊測試戰鬥(1)
+        self.assertTrue(all("gcd_coverage" not in 玩家 for 玩家 in 玩家列表))
+        self.assertEqual(self.計算器.建立統計()["fights_failed"], 1)
+        self.確認原始資料已釋放()
+        self.assertEqual(self.補齊測試戰鬥(2)[0]["gcd_coverage"]["percent"], 25.0)
+        self.確認原始資料已釋放()
+
+    def test_計算例外不讓長存計算器保留原始事件(self) -> None:
+        def 計算失敗(*_參數: Any, **_選項: Any) -> None:
+            raise RuntimeError("模擬計算例外")
+
+        with patch.object(fflogs.gcd_core, "calculate_gcd_coverage_from_raw_events", 計算失敗):
+            with self.assertRaisesRegex(RuntimeError, "模擬計算例外"):
+                self.補齊測試戰鬥(1)
+        self.確認原始資料已釋放()
+
+    def test_空事件同場只查一次(self) -> None:
+        查詢次數 = 0
+
+        def 空事件(*_參數: Any) -> list[dict[str, Any]]:
+            nonlocal 查詢次數
+            查詢次數 += 1
+            return []
+
+        with patch.object(fflogs.gcd_core, "query_fight_raw_events", 空事件):
+            self.補齊測試戰鬥(1)
+        self.assertEqual(查詢次數, 1)
+        self.確認原始資料已釋放()
 
 
 if __name__ == "__main__":

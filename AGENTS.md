@@ -230,3 +230,9 @@
 3. `scripts/complete_fflogs_refresh_queue.mjs` 對 `review_existing_visibility` 必須核對本次送單後的成功紀錄及重建索引：`hidden` 加 hidden 索引才結為 `hidden`，`public` 加純公開索引才結為 `done`。舊索引、來源分片、完整性隱藏、no-clear 或無繁中服玩家 checkpoint 均不得單獨結案。`retry_existing` 的收錄／完整性複核結案另需送單後的 `saved` checkpoint；已有公開或完整性來源卻沒有新 `saved` 時維持待處理，不得讓其他副本的新否定 checkpoint 提前結案。`queue_missing` 維持既有來源判定。送單時間優先採 `updated_at_iso`，缺值退回 `submitted_at_iso`；公開狀態重查與完整重抓缺少可解析送單時間時保留待處理，執行途中再次送單必須等待更晚的新結果。
 4. `scripts/fflogs_pipeline/state_store.py` 的 `write_progress_state()` 只供 `active_scan` 等頻繁進度更新，原子寫入主檔並保留既有 inline 紀錄及當輪未合併 checkpoint 差量，不重寫全部歷史 `checked_reports` 分片。舊 inline 資料或尚未建立分片的副本仍保留完整主檔內容；正式 checkpoint、清除 `processed_reports` 與收尾仍使用完整 `write_state()`，先安全合併分片再移除重複 inline 紀錄，不得把此最佳化擴大解讀為停止每輪歷史資料寫入。
 5. 執行時間預算除副本與深層 report 邊界外，也在淺層時間窗、遞迴分割、分頁及每次 HTTP 請求前檢查；不足時保留續跑進度，不推進未完成副本的掃描點。workflow 版控預設仍為 `FFLOGS_MAX_RUNTIME_SECONDS=6000`、`FFLOGS_RUNTIME_GRACE_SECONDS=900`，repository variables 的維運覆寫不能改稱為程式預設。
+
+### P. 2026-12-12 Actions 執行預算與 GCD 記憶體
+
+1. 即時 GCD 的 Casts graph、DamageDone 與 All raw events 僅在單場計算呼叫內共用，同場玩家仍只查一次，函式完成或例外離開後不得由計算器長期持有。跨場只保留技能／狀態 metadata 與衍生統計，不改變 GCD 演算法、資料契約或本輪查詢上限。
+2. 正式更新以全流程 3 小時內完成為目標，2026-12-12 已將 repository variable `FFLOGS_MAX_RUNTIME_SECONDS` 從 `14400` 恢復為 `6000`，收尾保留維持 `900` 秒。時間不足仍透過既有預算例外保存批次與 `active_scan`，未完成副本不得推進掃描點。軟預算不包含所有後續 CPU／磁碟收尾時間，不能將它宣稱為整輪硬上限。
+3. 抓取步驟每分鐘記錄系統可用記憶體及程序 RSS，結束後將 GNU time 的耗時、最高 RSS 與結束碼寫入 Step Summary。量測不得印出程序參數、環境變數或憑證；runner 失聯仍需核對 GitHub annotation 與量測，不能只憑無 traceback 就斷言是 OOM。

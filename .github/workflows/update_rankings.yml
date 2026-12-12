@@ -141,8 +141,9 @@ jobs:
           FFLOGS_HISTORY_SCAN_RECENT_GAP_HOURS: ${{ vars.FFLOGS_HISTORY_SCAN_RECENT_GAP_HOURS || '6' }}
           FFLOGS_HISTORY_MAX_DEEP_REPORTS_PER_RUN: ${{ vars.FFLOGS_HISTORY_MAX_DEEP_REPORTS_PER_RUN || '600' }}
           FFLOGS_HISTORY_MAX_DEEP_REPORTS_PER_GROUP_PER_RUN: ${{ vars.FFLOGS_HISTORY_MAX_DEEP_REPORTS_PER_GROUP_PER_RUN || '150' }}
-          # GitHub-hosted runner 有 6 小時硬上限；若 FFLogs 要求長時間憑證冷卻，
-          # 讓 fetch_fflogs.py 主動保留 active_scan 後結束，避免後續資料建置與 commit 被 runner 取消。
+          # 全流程目標為 3 小時；抓取預算包含 900 秒收尾保留，另外預留約 70 分鐘
+          # 給回補、建置與發布。repo variable 會覆蓋此預設，調整時須一併核對。
+          # 預算耗盡由 Python 保存 active_scan 後正常收尾，不以 timeout 殺掉未發布成果。
           FFLOGS_MAX_RUNTIME_SECONDS: ${{ vars.FFLOGS_MAX_RUNTIME_SECONDS || '6000' }}
           FFLOGS_RUNTIME_GRACE_SECONDS: ${{ vars.FFLOGS_RUNTIME_GRACE_SECONDS || '900' }}
           # 每輪優先抽查尚未巡檢的較新 report，之後依最久未巡檢順序輪替。
@@ -151,7 +152,26 @@ jobs:
           # 新 report 抓取時順手查同一場 Casts graph 並以本地演算法計算 GCD，只保存衍生結果。
           FFLOGS_FETCH_GCD_COVERAGE_ENABLED: ${{ vars.FFLOGS_FETCH_GCD_COVERAGE_ENABLED || 'true' }}
           FFLOGS_FETCH_GCD_COVERAGE_MAX_FIGHTS_PER_RUN: ${{ vars.FFLOGS_FETCH_GCD_COVERAGE_MAX_FIGHTS_PER_RUN || '150' }}
-        run: python scripts/fetch_fflogs.py
+        run: |
+          echo "本輪抓取預算 ${FFLOGS_MAX_RUNTIME_SECONDS} 秒，收尾保留 ${FFLOGS_RUNTIME_GRACE_SECONDS} 秒。"
+          # 舊 run 在抓取途中失聯且沒有 Python traceback。每分鐘保存系統可用記憶體
+          # 與最大程序 RSS，讓 runner 中途消失時仍有診斷線索；不輸出參數或環境變數。
+          (
+            while true; do
+              date -u '+%Y-%m-%dT%H:%M:%SZ'
+              free -m
+              ps -eo pid,comm,rss --sort=-rss | head -n 6 || true
+              sleep 60
+            done
+          ) &
+          RESOURCE_MONITOR_PID=$!
+          trap 'kill "$RESOURCE_MONITOR_PID" 2>/dev/null || true' EXIT
+          FETCH_EXIT=0
+          /usr/bin/time -f '抓取耗時 %e 秒，最高 RSS %M KiB，結束碼 %x' \
+            -o "$RUNNER_TEMP/fflogs-resource-usage.txt" \
+            python -u scripts/fetch_fflogs.py || FETCH_EXIT=$?
+          cat "$RUNNER_TEMP/fflogs-resource-usage.txt" | tee -a "$GITHUB_STEP_SUMMARY"
+          exit "$FETCH_EXIT"
 
       - name: 輸出混合上傳分派完成度
         env:

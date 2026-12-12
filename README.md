@@ -15,6 +15,7 @@ FFXIV 繁中服排行榜是以 FFLogs 公開報告為來源的社群專案，整
 - 坦克與治療職業另整理承傷、治療、防護、過量治療與有效減傷覆蓋等支援統計。
 - FFLogs 報告狀態、hidden delta、同場多份上傳與歷史戰鬥完整性結果都保留可追溯脈絡；新 report 不再執行戰鬥完整性驗證。已收錄報告的公開狀態重查會在一般掃描前優先處理，並以送單後的成功查詢與重建索引確認結案；流程與設定見[資料管線與維護流程](docs/data-pipeline.md)。
 - 自動更新改由 Cloudflare 排程器每 5 分鐘檢查，空閒時以約 30 分鐘為觸發目標；repo 有執行中或排隊任務時等待完成。Worker 須依[排程部署文件](docs/cloudflare-rankings-scheduler.md)完成啟用；網站仍以 GitHub Pages 與 Cloudflare 提供靜態內容。
+- 每輪更新以 3 小時內完成為目標，主抓取採 6000 秒可續跑預算並保留後續建置與發布時間。正式變數、資源量測與耗時限制見[部署與自動更新](docs/deployment.md)。
 
 完整功能與規則請見 [功能與頁面](docs/features.md)，網址行為請見 [分享網址、SEO 與 OG](docs/routing-and-seo.md)。
 

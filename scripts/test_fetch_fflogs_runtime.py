@@ -1,0 +1,210 @@
+from __future__ import annotations
+
+import contextlib
+import copy
+import io
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import patch
+
+import fetch_fflogs as fflogs
+
+
+測試時間 = 1_780_876_800_000
+原掃描時間 = 測試時間 - 3_600_000
+
+
+def 建立副本(鍵: str, 區域: int) -> dict[str, Any]:
+    return {
+        "key": 鍵,
+        "name": f"時間預算測試 {鍵}",
+        "enabled": True,
+        "zone_id": 區域,
+        "encounter_id": 區域,
+        "difficulty": 100,
+        "scan_start_date": "2026-06-01T00:00:00Z",
+    }
+
+
+def 建立報告(代碼: str, 副本: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "report_code": 代碼,
+        "title": "時間預算離線測試",
+        "report_start_time": 測試時間 - 60_000,
+        "fights": [{
+            "fight_id": 1,
+            "encounter_id": 副本["encounter_id"],
+            "difficulty": 100,
+            "clear_time_ms": 60_000,
+            "damage_time_ms": 60_000,
+            "recorded_at_iso": "2026-06-08T00:00:00Z",
+            "players": [{
+                "name": f"測試角色 {代碼}",
+                "server": "巴哈姆特",
+                "job": "BlackMage",
+                "rdps": 20_000,
+                "dps": 21_000,
+                "total_damage": 1_260_000,
+                "fflogs_id": 7,
+            }],
+        }],
+    }
+
+
+class FetchFFLogsRuntimeTest(unittest.TestCase):
+    def test_時間耗盡仍保存已完成批次且下輪接續未完成報告(self) -> None:
+        # 三個不同 zone 分別代表已完成、執行中、尚未開始的副本。第二個副本
+        # 只完成一份 report 就耗盡預算，刻意低於批次門檻，以驗證收尾不會遺失成果。
+        副本清單 = [建立副本(鍵, 區域) for 鍵, 區域 in (
+            ("completed", 901), ("interrupted", 902), ("unstarted", 903),
+        )]
+        新報告 = {
+            "completed": ["Completed"],
+            "interrupted": ["Buffered", "Deferred"],
+            "unstarted": ["Later"],
+        }
+        時鐘 = [0.0]
+        首輪 = [True]
+        已整理: list[str] = []
+        舊報告: dict[str, dict[str, Any]] = {}
+
+        def 模擬淺層掃描(
+            _session: Any, _認證池: Any, 副本: dict[str, Any], *_參數: Any, **_選項: Any,
+        ) -> list[dict[str, Any]]:
+            return [
+                {"code": 代碼, "startTime": 測試時間 - 2_000 + 序號}
+                for 序號, 代碼 in enumerate(新報告[副本["key"]])
+            ]
+
+        def 模擬報告成績(
+            _session: Any, _認證池: Any, 副本: dict[str, Any], 報告: dict[str, Any], *_參數: Any,
+        ) -> dict[str, Any]:
+            代碼 = 報告["code"]
+            已整理.append(代碼)
+            if 首輪[0] and 代碼 == "Buffered":
+                # 推進真實預算檢查使用的時鐘，讓下一份 report 在送出請求前停止。
+                # 不替換預算判定或主流程的例外處理，避免測試自行製造成功收尾。
+                時鐘[0] = 91.0
+            return 建立報告(代碼, 副本)
+
+        with (
+            tempfile.TemporaryDirectory(prefix="fflogs-runtime-test-") as 暫存,
+            contextlib.ExitStack() as 替換,
+        ):
+            根目錄 = Path(暫存)
+            狀態路徑 = 根目錄 / "data" / "state.json"
+            設定路徑 = 根目錄 / "config" / "encounters.json"
+            設定路徑.parent.mkdir(parents=True)
+            設定路徑.write_text(json.dumps(副本清單, ensure_ascii=False), encoding="utf-8")
+            輸出 = io.StringIO()
+            替換.enter_context(contextlib.redirect_stdout(輸出))
+            替換.enter_context(contextlib.redirect_stderr(輸出))
+            for 名稱, 值 in {
+                "專案根目錄": 根目錄,
+                "狀態檔案路徑": 狀態路徑,
+                "副本設定檔路徑": 設定路徑,
+                "排除報告代碼": set(),
+                "既有報告狀態巡檢已啟用": False,
+                "最大執行秒數": 100,
+                "執行收尾保留秒數": 10,
+                "執行開始時間": 0.0,
+                "排行榜批次寫入報告數": 25,
+                "全域歷史失準報告代碼": set(),
+            }.items():
+                替換.enter_context(patch.object(fflogs, 名稱, 值))
+            替換.enter_context(patch.object(fflogs.time, "monotonic", side_effect=lambda: 時鐘[0]))
+            替換.enter_context(patch.object(fflogs, "現在毫秒", return_value=測試時間))
+            for 名稱, 值 in {
+                "讀取認證設定": [],
+                "FFLogs認證池": SimpleNamespace(認證清單=[object()]),
+                "讀取副本設定清單": 副本清單,
+                "讀取全部有效副本設定清單": 副本清單,
+                "讀取指定報告代碼": (set(), set()),
+                "清單設定": [],
+                "即時GCD覆蓋率計算器": SimpleNamespace(啟用=False, 建立統計=lambda: {}),
+                "讀取戰鬥完整性檢核設定": SimpleNamespace(enabled=False),
+                "建立延遲掃描區間": (None, None),
+                "建立歷史補查區間": ([], None),
+                "取得本輪報告繁中服檢查結果": (True, []),
+                "查詢報告完整戰鬥清單": {"fights": []},
+            }.items():
+                替換.enter_context(patch.object(fflogs, 名稱, return_value=值))
+            替換.enter_context(patch.object(fflogs.integrity_cache.FightIntegrityMeasurementCache, "load"))
+            替換.enter_context(patch.object(fflogs, "擷取最新報告", side_effect=模擬淺層掃描))
+            替換.enter_context(patch.object(fflogs, "建立報告成績", side_effect=模擬報告成績))
+            # 保留真實來源分片、state 分片及公開 JSON 寫入，只隔離外部 API。
+            替換.enter_context(patch.object(
+                fflogs.requests.sessions.Session, "request", side_effect=AssertionError("離線測試不得呼叫網路"),
+            ))
+            重建 = 替換.enter_context(patch.object(
+                fflogs, "重建公開排行榜檔案", wraps=fflogs.重建公開排行榜檔案,
+            ))
+
+            初始狀態: dict[str, Any] = {"last_scanned_at": 原掃描時間, "encounters": {}}
+            for 副本 in 副本清單:
+                鍵 = 副本["key"]
+                舊代碼 = f"Old{鍵}"
+                舊報告[鍵] = 建立報告(舊代碼, 副本)
+                fflogs.寫入排行榜檔案(副本, {"reports": {舊代碼: copy.deepcopy(舊報告[鍵])}})
+                舊報告[鍵] = fflogs.讀取排行榜檔案(副本)["reports"][舊代碼]
+                初始狀態["encounters"][鍵] = {
+                    "last_scanned_at": 原掃描時間,
+                    "checked_reports": {舊代碼: {"status": "saved", "processed_at": 原掃描時間}},
+                }
+            fflogs.寫入狀態檔案(初始狀態)
+
+            self.assertEqual(fflogs.main(), 0, 輸出.getvalue())
+            狀態 = fflogs.讀取狀態檔案()
+            self.assertEqual(已整理, ["Completed", "Buffered"])
+            self.assertFalse(狀態["last_run_completed"])
+            self.assertTrue(狀態["last_run_stats"]["time_budget_exhausted"])
+            self.assertEqual(狀態["last_scanned_at"], 原掃描時間)
+            self.assertEqual(狀態["encounters"]["completed"]["last_scanned_at"], 測試時間)
+            for 鍵 in ("interrupted", "unstarted"):
+                self.assertEqual(狀態["encounters"][鍵]["last_scanned_at"], 原掃描時間)
+            中斷狀態 = 狀態["encounters"]["interrupted"]
+            self.assertEqual(中斷狀態["active_scan"]["current_report_code"], "Deferred")
+            self.assertTrue(中斷狀態["active_scan"]["time_budget_exhausted"])
+            self.assertEqual(中斷狀態["checked_reports"]["Buffered"]["status"], "saved")
+            self.assertNotIn("Deferred", 中斷狀態["checked_reports"])
+            重建.assert_called_once_with()
+            for 副本 in 副本清單:
+                鍵 = 副本["key"]
+                保存來源 = fflogs.讀取排行榜檔案(副本)
+                self.assertEqual(保存來源["reports"][f"Old{鍵}"]["fights"], 舊報告[鍵]["fights"])
+                公開 = json.loads(fflogs.排行榜檔案路徑(副本, public=True).read_text(encoding="utf-8"))
+                公開代碼 = {列["report_code"] for 列 in 公開["ranking_entries"]}
+                本輪已落地 = {
+                    "completed": {"Completed"},
+                    "interrupted": {"Buffered"},
+                    "unstarted": set(),
+                }
+                預期 = {f"Old{鍵}"} | 本輪已落地[鍵]
+                self.assertEqual(公開代碼, 預期)
+
+            # 第二輪直接讀剛才落地的真實分片，必須略過已完成報告並補完剩餘兩份。
+            首輪[0] = False
+            時鐘[0] = 0.0
+            self.assertEqual(fflogs.main(), 0, 輸出.getvalue())
+            self.assertEqual(已整理, ["Completed", "Buffered", "Deferred", "Later"])
+            最終狀態 = fflogs.讀取狀態檔案()
+            self.assertTrue(最終狀態["last_run_completed"])
+            self.assertFalse(最終狀態["last_run_stats"]["time_budget_exhausted"])
+            for 副本 in 副本清單:
+                副本狀態 = 最終狀態["encounters"][副本["key"]]
+                self.assertEqual(副本狀態["last_scanned_at"], 測試時間)
+                self.assertNotIn("active_scan", 副本狀態)
+                self.assertTrue(set(新報告[副本["key"]]).issubset(副本狀態["checked_reports"]))
+                公開 = json.loads(fflogs.排行榜檔案路徑(副本, public=True).read_text(encoding="utf-8"))
+                self.assertEqual(
+                    {列["report_code"] for 列 in 公開["ranking_entries"]},
+                    {f"Old{副本['key']}", *新報告[副本["key"]]},
+                )
+
+
+if __name__ == "__main__":
+    unittest.main()
