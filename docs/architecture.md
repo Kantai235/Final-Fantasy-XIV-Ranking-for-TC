@@ -87,7 +87,7 @@ Honey 是前一節所述的獨立 Python 趣味管線；`scripts/fetch_honey_b_f
 - Users repo 的個別玩家主檔與 `user-entry-details`；預設主來源為 raw GitHub，備援為 jsDelivr，可由 `VITE_USER_DATA_BASE_URL` 與 `VITE_USER_DATA_FALLBACK_BASE_URLS` 覆寫。
 - 選填獨立 CDN 的使用者索引；預設仍由主站 `/data/users/index.json` 提供，可用 `VITE_USER_INDEX_BASE_URL` 覆寫。
 
-`src/utils/publicData.js` 集中組合上述 URL。頁面與元件不得自行硬編 repo URL，也不得直接呼叫 FFLogs。唯一的前端跨網域站務互動是 FAQ 透過 `src/utils/reportStatus.js` 以 JSONP 呼叫公開 Apps Script endpoint，查詢 report 可讀狀態或送入受限待處理名單；OAuth 留在 Apps Script Properties，不進瀏覽器。
+`src/utils/publicData.js` 集中組合上述 URL。頁面與元件不得自行硬編 repo URL，也不得直接呼叫 FFLogs。FAQ 透過 `src/utils/reportStatus.js` 以匿名 `fetch` 取得 [Apps Script 的 JSON 回應](../apps-script/fflogs-report-status/README.md#前端-json-查詢)，用於查詢 report 可讀狀態及送單。此功能使用的 OAuth 憑證保存在 Apps Script Properties，不進瀏覽器。
 
 ### 前端狀態邊界
 

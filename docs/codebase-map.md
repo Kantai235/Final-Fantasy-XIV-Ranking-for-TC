@@ -18,7 +18,8 @@
 | `index.html` | Vite HTML 入口、站台層 SEO／OG、favicon、manifest 與 JSON-LD。 | [routing-and-seo.md](routing-and-seo.md) |
 | `vite.config.js` | Vue plugin、`base_path` 與 dev／preview allowed hosts。 | [getting-started.md](getting-started.md)、[routing-and-seo.md](routing-and-seo.md) |
 | `README.md` | 專案入口與文件導覽，不承載完整演算法規則。 | [docs/README.md](README.md) |
-| `AGENTS.md`、`CLAUDE.md` | 鎖定的協作準則與已確立技術決策。 | 本身 |
+| [AGENTS.md](../AGENTS.md)、[CLAUDE.md](../CLAUDE.md) | 相同的協作準則與任務查閱指引。 | [文件分工](README.md#文件分類與權威範圍) |
+| `docs/technical-decisions.md` | 原附錄 A～Q 的歷史紀錄、修正提示與主題索引。 | [技術決策沿革](technical-decisions.md) |
 
 ## 前端應用
 
@@ -215,7 +216,7 @@
 | `public/og-image.png` | 站台層級社群預覽圖。 |
 | `public/author.png`、`public/telegram.png` | 作者與 Telegram UI 靜態圖片。 |
 | `docs/gcd_xivanalysis_audit*.json` | 人工抽樣對齊 xivanalysis 的已提交稽核證據；不是網站公開資料契約。 |
-| `apps-script/fflogs-report-status/Code.gs` | 站務端 FFLogs 可讀狀態查詢、JSONP 與 Google Sheet 送單。 |
+| `apps-script/fflogs-report-status/Code.gs` | 站務端 FFLogs 可讀狀態查詢、JSON 回應、舊版 JSONP 相容與 Google Sheet 送單。 |
 | `apps-script/fflogs-report-status/appsscript.json` | Apps Script runtime、時區與 OAuth scope。 |
 
 設定欄位見 [config/README.md](../config/README.md)，Apps Script 部署見 [專用 README](../apps-script/fflogs-report-status/README.md)。

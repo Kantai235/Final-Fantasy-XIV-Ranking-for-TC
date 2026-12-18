@@ -1,6 +1,6 @@
 # 文件索引
 
-這個目錄保存 README 拆分後的主題文件。每項規則只應有一份主要說明，其它文件以連結補充脈絡，避免同一個排程、欄位或演算法散落多份副本後逐漸不一致。
+本目錄依主題整理現行規格與操作流程。每項規則只在一份主題文件維護，其他文件以連結補充脈絡。需要查明舊設定的原因或更正時間時，可按原附錄編號查閱[技術決策沿革](technical-decisions.md#按任務查閱)。
 
 ## 建議閱讀順序
 
@@ -16,6 +16,8 @@
 | 文件 | 主要讀者 | 主要權威範圍 |
 | --- | --- | --- |
 | [../README.md](../README.md) | 所有人 | 專案定位、最短啟動流程、安全原則與文件入口。 |
+| [AGENTS.md](../AGENTS.md)、[CLAUDE.md](../CLAUDE.md) | 專案協作者 | 鎖定的運作準則與任務查閱指引。 |
+| [technical-decisions.md](technical-decisions.md) | 需要追溯決策的維護者 | 原附錄 A～Q 的歷史紀錄與現行文件對照。 |
 | [getting-started.md](getting-started.md) | 新協作者 | 安裝、環境變數、Data repo hydrate 與驗證選擇。 |
 | [commands.md](commands.md) | 開發者／維運者 | `package.json` 全部指令、外部存取與寫入風險。 |
 | [features.md](features.md) | 產品、前端與資料開發者 | 使用者可見頁面、偏好、版本、支援統計與成就行為。 |
@@ -38,7 +40,8 @@
 
 ## 文件維護規則
 
-- README 保持入口層級；長篇功能、指令、資料或部署規則放入對應主題文件。
+- README 保持入口層級。新增技術決策時，在上表對應的主題文件記錄原因、適用範圍與驗證方式，保留舊附錄原文供追溯。
+- `AGENTS.md` 與 `CLAUDE.md` 的第 1～12 條僅能由使用者發起變更。調整文末的任務指引時，兩份檔案須保持一致，並檢查相對連結。
 - 新增、刪除或重新命名程式碼／測試檔時，更新 [codebase-map.md](codebase-map.md)。
 - 新增或修改 npm script 時，更新 [commands.md](commands.md)。
 - 指令、環境變數、排程、資料契約或技術決策改變時，逐一檢查 [../AGENTS.md](../AGENTS.md)、[../CLAUDE.md](../CLAUDE.md) 與 [../README.md](../README.md)。

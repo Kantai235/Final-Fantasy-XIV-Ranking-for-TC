@@ -1,6 +1,6 @@
 # 資料管線與維護流程
 
-資料管線分成 FFLogs 抓取、公開排行榜重建、使用者資料建置與資料驗證。資料契約細節請先讀 [data-contracts.md](data-contracts.md)。
+資料管線分成 FFLogs 抓取、公開排行榜重建、使用者資料建置與資料驗證。執行本機抓取或建置前，先依[載入權威資料](getting-started.md#載入權威資料)執行 `npm run sync:data -- --dry-run`，確認無差異後再還原快照。歷史資料保護規則見[資料契約](data-contracts.md#append-only-保護原則)。
 
 ## 一般更新流程
 
@@ -92,8 +92,8 @@ npm run fetch:honey-fans
 
 | 策略 | 預設脈絡 |
 | --- | --- |
-| 近期掃描 | `incremental_lookback_hours=24`；深層候選先處理人工重抓及本輪截止前 24 小時報告，再依原順序接續舊候選。no-clear 只在固定首次判定起點後的重試窗內自動重查，incomplete 保持可重試。 |
-| 延遲掃描 | workflow 預設掃 24-72 小時前的 reports，一般只選 state 與排行榜都沒見過的新 report；UCoB 通關規則重判例外會重查需要更新 `clear_rule_revision` 的既有 report。啟用時，落在此範圍的已選候選排在真正近期之後、舊積欠之前，涵蓋錄製跨日或較晚上傳的報告。 |
+| 近期掃描 | `incremental_lookback_hours=24`。深查先處理指定報告，再處理本輪截止前 24 小時的候選。無通關紀錄的重試期限從首次判定起算，資料不完整的報告仍可重試。 |
+| 延遲掃描 | workflow 預設掃 24–72 小時前的 reports，主要補抓尚未收錄的新報告。通關規則與混合報告分派的重查例外見下文。這批候選在近期報告之後、舊積欠之前處理，涵蓋錄製跨日或較晚上傳的報告。 |
 | 歷史補查 | workflow 預設每輪掃 1 個 168 小時視窗，最多選入 600 份深層候選，且同一 zone/difficulty 群組最多 150 份，抓回後來才公開或延後匯出的 logs。 |
 | 公開狀態重查 | 一般掃描前先處理 `FFLOGS_VISIBILITY_REVIEW_REPORT_CODES`，只確認指定 report 的可見度，不重抓玩家戰鬥資料。 |
 | 既有 report 狀態巡檢 | 公開狀態重查後、一般掃描前執行；優先檢查尚未巡檢的較新 report，再依最久未巡檢順序輪替，workflow 預設 25 份。 |
@@ -125,7 +125,7 @@ npm run fetch:honey-fans
 
 近期掃描負責最近 24 小時完整重查。`skipped_no_clear` 與 `deferred_incomplete_export` 會在重試窗內被視為未完成，重新進入深層檢查，避免剛上傳但尚未匯出通關 fight 的 report 被舊快取永久擋住。
 
-延遲掃描固定檢查 24-72 小時前的 reports，但使用嚴格已知 report 集合：凡是已在 state 或排行榜出現過的 report 原則上都會略過。這段主要補抓後來才出現在 reports 查詢中的新 report，不重查既有 no-clear 紀錄；唯一例外是 UCoB 通關規則重判，因舊版可能把 `fightPercentage=80` 的通關寫成 `skipped_no_clear`，所以尚未寫入目前 `clear_rule_revision` 的已知 UCoB report 仍會穿透快取重新深查。
+延遲掃描通常略過已在 state 或排行榜出現的 report。若舊版曾將 `fightPercentage=80` 的 UCoB 通關誤判為 `skipped_no_clear`，可依 `clear_rule_revision` 重新深查。另一項例外是尚未套用目前[混合報告分派規則](#mixed-report-分派)的報告，兩種重查各自記錄版本。
 
 歷史補查會從副本的 `history_scan_start_date`、`scan_start_date` 或 `initial_scan_start_date` 開始，依 `data/state.json` 內各副本的 `history_scan_cursor_at` 往後輪巡。一般副本只會把尚未在 state 或排行榜中的 report 選入候選，適合抓回當時未公開、後來改成公開，或 FFLogs 延後完成匯出的更舊 logs。候選先受整輪 `FFLOGS_HISTORY_MAX_DEEP_REPORTS_PER_RUN` 限制，再受 `FFLOGS_HISTORY_MAX_DEEP_REPORTS_PER_GROUP_PER_RUN` 的 zone/difficulty 分組限制，避免舊絕本同區大量候選讓其它副本長時間沒有深查預算。絕本額外支援通關規則重判：當程式內的 `clear_rule_revision` 更新時，近期、延遲與歷史來源只要看到本次規則版本明確影響的既有絕本 report，都要讓該副本穿透 checked_reports 已處理快取重新深查；目前受影響的是 UCoB。已確認沒有繁中服玩家的 report 不會因通關規則版本重刷，因為通關判斷不會改變 `masterData` 的玩家伺服器。重判完成後會在 `checked_reports` / `processed_reports` 記錄版本，避免同一份 report 每輪都被重刷。若深查上限使本輪候選出現 deferred，`fetch_fflogs.py` 會把 `history_scan_cursor_at` 停在最後一筆已選候選 report 的 `startTime`；若該副本本輪未分到深查額度，游標會停回本輪時間窗起點，避免尚未處理的 report 被推到下一輪全區間輪巡後才重試。
 
@@ -168,7 +168,7 @@ npm run backfill:support:history
 
 ## 戰鬥完整性檢核（已退役）
 
-7.2 以前為處理 FFLogs 普攻資料異常而加入的戰鬥完整性防護已停止使用。現行
+為處理 FFLogs 普攻資料異常而加入的[舊防護](technical-decisions.md#i-2026-07-28-後普攻資料完整性暫時防護)已退役。現行
 `fetch_fflogs.py` 不再查詢 Target Damage、最大生命值、Attack 事件或 M8S 機制事件；新
 report 只要通過既有的公開可讀、繁中服玩家、副本與通關條件，就直接寫入排行榜來源。
 

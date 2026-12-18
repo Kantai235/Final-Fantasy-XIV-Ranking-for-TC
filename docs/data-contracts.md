@@ -170,7 +170,9 @@ Cloudflare 模式維持 `schema_version=1`，在 `schedule` 新增選填的 `sch
 
 個人成績單會用 `fight_hash + 角色 + 伺服器 + 職業` 合併同一場戰鬥的多份上傳。合併列保留代表成績與細節指標，完整 `report_variants` 與 `source_reports` 由 `user-entry-details` 按需載入，讓前端報告彈窗可分頁切換不同 report 來源。
 
-個人成績單未套用職業篩選時，副本代表列與分享用代表職業優先選同職 `job_rank` 最前面的有效紀錄；`summary.best_rdps` 仍保留最高 rDPS，避免把「代表職業」與「最高輸出」混成同一件事。
+職業 Rank 以每位角色在該副本、該職業的最佳有效紀錄排名。同職分位則由 `scripts/build_user_data.mjs` 的 `attachRdpsPerformance` 使用同副本、同職業的所有有效公開場次計算，須有 rDPS 且 Active 達 50%。未達門檻的紀錄仍可有 `job_rank`，但 `performance.qualified` 為 `false`，同職分位顯示 `-`。
+
+個人成績單未篩選職業時，`src/utils/userProfileSorting.js` 依顯示模式選擇副本代表列與頁面分享文案的代表職業。前 N% 模式先比 `job_rank`，平手再比 `performance.top_percent`。PR 模式優先使用 `performance.score_percentile`，缺值時才由 `performance.rank` 與 `performance.sample_count` 回推。`summary.best_rdps` 另存最高 rDPS，避免跨職業直接比較輸出來選代表。
 
 若同名角色有跨伺服器的公開紀錄，公開排行榜、`public/data/users/*.json`、`public/data/users/index.json`、近期動態、隊伍榜與伺服器對比等公開衍生資料，都必須以「角色名稱 + 伺服器」拆成不同玩家。遊戲允許不同伺服器使用相同角色名稱，因此目前不再自動處理轉服合併；`canonical_server` 僅保留為前端相容欄位，值等於該份個人成績單自己的伺服器，`server_aliases` 預設為空陣列，公開條目也不再輸出 `original_server`。
 

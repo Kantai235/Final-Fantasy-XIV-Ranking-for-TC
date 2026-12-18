@@ -150,7 +150,7 @@ VITE_USER_INDEX_BASE_URL=
 ```
 
 - GA Measurement ID 留空即停用分析；本機只有 `VITE_GA_ENABLE_IN_DEV=true` 才送事件。
-- Apps Script URL 是公開 JSONP endpoint，不是 OAuth secret。
+- Apps Script URL 供前端[匿名查詢 JSON](../apps-script/fflogs-report-status/README.md#前端-json-查詢)。此功能使用的 FFLogs OAuth 憑證保存在 Apps Script Properties。
 - `VITE_USER_DATA_BASE_URL` 覆寫個別玩家主檔與報告細節來源。
 - `VITE_USER_DATA_FALLBACK_BASE_URLS` 可用逗號或換行加入備援來源；未自訂主來源時預設包含 jsDelivr。
 - 使用者索引預設保留在主站 `/data/users/index.json`；只有需要搬到獨立 CDN 時才設定 `VITE_USER_INDEX_BASE_URL`。

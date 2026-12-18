@@ -126,6 +126,7 @@ npm run validate:data
 | 文件 | 適用情境 |
 | --- | --- |
 | [docs/README.md](docs/README.md) | 文件索引、閱讀順序與權威來源分工。 |
+| [技術決策沿革](docs/technical-decisions.md) | 按主題查閱原附錄 A～Q、後續更正與已退役的做法。 |
 | [docs/getting-started.md](docs/getting-started.md) | 初次安裝、環境變數、Data repo hydrate 與驗證策略。 |
 | [docs/features.md](docs/features.md) | 頁面功能、共用偏好、版本紀錄、支援統計與成就規則。 |
 | [docs/architecture.md](docs/architecture.md) | 三層架構、資料流、repo 分工與前端邊界。 |
@@ -149,4 +150,4 @@ npm run validate:data
 - 純文件或文案變更只做相符的 Markdown／連結檢查與 `git diff`；只有實際影響資料產物或契約時才執行使用者資料建置與全量驗證。
 - 所有協作、註解、文件與 commit message 使用繁體中文（台灣用語）。
 
-協作者在修改前還必須完整閱讀 [AGENTS.md](AGENTS.md) 或對應代理準則；README 是入口文件，不取代專案運作準則。
+協作者修改前須完整閱讀 [AGENTS.md](AGENTS.md) 或 [CLAUDE.md](CLAUDE.md)。兩份準則內容相同，文末列出各類任務應查閱的主題文件。
